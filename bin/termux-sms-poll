@@ -1,137 +1,101 @@
-#!/usr/bin/env python3
-"""
-termux-sms-poll — one poll pass: check for new SMS and MMS, advance the
-high-water marks, record each via the shared message manager
-(_termux_sms_lib), and fan out to any registered handlers.
+#!/data/data/com.termux/files/usr/bin/sh
+# termux-sms-poll — one poll pass: check for new SMS and MMS, advance the
+# high-water marks, record each via the shared message manager
+# (_termux_sms_lib.sh), and fan out to any registered handlers.
+#
+# Runs as a single pass; the sv run script wraps it in a sleep loop.
+# Designed so there is exactly ONE poller for the SIM's inbox, ever --
+# multiple consumers (an openclaw channel, a standalone auto-responder,
+# whatever else) subscribe as handlers instead of each polling
+# independently, which is what actually avoids two things racing to
+# process the same inbound message.
+#
+# Handlers: any executable file in ~/.config/termux-sms/handlers.d/ gets
+# run once per new message, with the message as JSON on stdin and the
+# type ("sms" or "mms") as argv[1]. A handler that exits non-zero (or
+# runs past 30 s) is logged and skipped -- one broken handler never
+# blocks the others or blocks state advancement.
+#
+# Usage:
+#   termux-sms-poll           Run one poll pass
+#   termux-sms-poll --once    Same (explicit, for clarity in cron/manual runs)
 
-Runs as a single pass; the sv run script wraps it in a sleep loop (same
-shape as svbase-health's watchdog). Designed so there is exactly ONE
-poller for the SIM's inbox, ever -- multiple consumers (an openclaw
-channel, a standalone auto-responder, whatever else) subscribe as
-handlers instead of each polling independently, which is what actually
-avoids two things racing to process the same inbound message.
+set -u
+BIN_DIR=$(dirname "$(readlink -f "$0")")
+TSMS_LOG_TAG=termux-sms-poll
+. "$BIN_DIR/_termux_sms_lib.sh"
 
-Handlers: any executable file in ~/.config/termux-sms/handlers.d/ gets
-run once per new message, with the message as JSON on stdin and the
-type ("sms" or "mms") as argv[1]. A handler that exits non-zero is
-logged and skipped -- one broken handler never blocks the others or
-blocks state advancement.
+log() { printf '[termux-sms-poll] %s\n' "$*"; }
 
-Usage:
-  termux-sms-poll           Run one poll pass
-  termux-sms-poll --once    Same (explicit, for clarity in cron/manual runs)
-"""
+# ── Rate-limit fix (folded in from sms-limit-apply) ─────────────────────────
+# Non-fatal: the device may not be rooted; sends will just fail later.
 
-import sys, os, json, subprocess
-from pathlib import Path
-
-BIN_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(BIN_DIR))
-import _termux_sms_lib as mgr
-
-SU = "/system/xbin/su"
-SMS_RATE_SETTINGS = [
-    ("sms_outgoing_check_max_count", "99999"),
-    ("sms_outgoing_check_interval_ms", "99999999"),
-]
-
-
-def log(msg):
-    print(f"[termux-sms-poll] {msg}")
-
-
-def warn(msg):
-    print(f"[termux-sms-poll] WARN: {msg}", file=sys.stderr)
-
-
-# ── Rate-limit fix (folded in from sms-limit-apply) ────────────────────────────
-
-def apply_rate_limit_fix():
-    for key, value in SMS_RATE_SETTINGS:
-        try:
-            subprocess.run([SU, "-c", f"settings put global {key} {value}"],
-                            capture_output=True, timeout=5)
-        except Exception:
-            pass  # non-fatal -- device may not be rooted; sends will just fail later
-
-
-# ── Fetch (shells out to sms-receive / mms-receive -- no logic duplicated) ────
-
-def run_json(cmd, timeout=45):
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return json.loads(result.stdout)
-    except Exception as e:
-        warn(f"{cmd[0]} failed: {e}")
-        return []
-
-
-def fetch_new_sms(since_id):
-    return run_json([str(BIN_DIR / "sms-receive"), "--since", str(since_id), "--oldest-first", "--json"])
-
-
-def fetch_new_mms(since_id, save_dir):
-    return run_json([str(BIN_DIR / "mms-receive"), "--since", str(since_id), "--oldest-first", "--save", save_dir, "--json"])
-
+apply_rate_limit_fix() {
+    for kv in sms_outgoing_check_max_count=99999 sms_outgoing_check_interval_ms=99999999; do
+        timeout 5 su -c "settings put global ${kv%%=*} ${kv#*=}" >/dev/null 2>&1 || true
+    done
+}
 
 # ── Handlers ────────────────────────────────────────────────────────────────
 
-def dispatch_to_handlers(kind, message):
-    if not mgr.HANDLERS_DIR.is_dir():
-        return
-    payload = json.dumps(message)
-    for handler in sorted(mgr.HANDLERS_DIR.iterdir()):
-        if not handler.is_file() or not os.access(handler, os.X_OK):
-            continue
-        try:
-            subprocess.run([str(handler), kind], input=payload, text=True,
-                            capture_output=True, timeout=30, check=True)
-        except subprocess.CalledProcessError as e:
-            warn(f"handler {handler.name} exited {e.returncode} for {kind} id={message.get('id')}")
-        except Exception as e:
-            warn(f"handler {handler.name} failed for {kind} id={message.get('id')}: {e}")
-
+dispatch_to_handlers() {   # KIND MESSAGE_JSON
+    _kind=$1; _msg=$2
+    [ -d "$TSMS_HANDLERS_DIR" ] || return 0
+    _id=$(printf '%s' "$_msg" | jq -r '.id')
+    for _h in "$TSMS_HANDLERS_DIR"/*; do
+        [ -f "$_h" ] && [ -x "$_h" ] || continue
+        printf '%s' "$_msg" | timeout 30 "$_h" "$_kind" >/dev/null 2>&1; _rc=$?
+        if [ "$_rc" -eq 124 ]; then
+            tsms_warn "handler $(basename "$_h") timed out for $_kind id=$_id"
+        elif [ "$_rc" -ne 0 ]; then
+            tsms_warn "handler $(basename "$_h") exited $_rc for $_kind id=$_id"
+        fi
+    done
+}
 
 # ── Main ────────────────────────────────────────────────────────────────────
 
-def main():
-    cfg = mgr.load_config()
-    save_dir = os.path.expanduser(cfg.get("save_dir", "~/.termux-sms/media/inbound"))
+save_dir=$(tsms_cfg_file_get save_dir) || save_dir="~/.termux-sms/media/inbound"
+save_dir=$(tsms_expand_tilde "$save_dir")
 
-    apply_rate_limit_fix()
+apply_rate_limit_fix
 
-    state = mgr.load_state()
-    if state is None:
-        state = mgr.init_fresh_state(run_json)
-        mgr.save_state(state)
-        log(f"first run -- starting from current (sms={state['smsHighWater']}, "
-            f"mms={state['mmsHighWater']}), not replaying history")
-        return
-    changed = False
+if ! state=$(tsms_load_state); then
+    state=$(tsms_init_fresh_state)
+    tsms_save_state "$state"
+    log "first run -- starting from current (sms=$(printf '%s' "$state" | jq -r .smsHighWater), mms=$(printf '%s' "$state" | jq -r .mmsHighWater)), not replaying history"
+    exit 0
+fi
 
-    new_sms = fetch_new_sms(state["smsHighWater"])
-    for msg in new_sms:
-        if msg["id"] <= state["smsHighWater"]:
-            continue
-        state["smsHighWater"] = msg["id"]
-        changed = True
-        log(f"new SMS id={msg['id']} from={msg['sender']}")
-        mgr.log_message("inbound", "sms", msg)
-        dispatch_to_handlers("sms", msg)
+sms_hw=$(printf '%s' "$state" | jq -r '.smsHighWater')
+mms_hw=$(printf '%s' "$state" | jq -r '.mmsHighWater')
+changed=0
 
-    new_mms = fetch_new_mms(state["mmsHighWater"], save_dir)
-    for msg in new_mms:
-        if msg["id"] <= state["mmsHighWater"]:
-            continue
-        state["mmsHighWater"] = msg["id"]
-        changed = True
-        log(f"new MMS id={msg['id']} from={msg.get('sender')}")
-        mgr.log_message("inbound", "mms", msg)
-        dispatch_to_handlers("mms", msg)
+tmp=$(mktemp "${TMPDIR:-/tmp}/termux-sms-poll.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
 
-    if changed:
-        mgr.save_state(state)
+tsms_run_json 45 "$BIN_DIR/sms-receive" --since "$sms_hw" --oldest-first --json \
+    | jq -c '.[]' > "$tmp"
+while IFS= read -r msg; do
+    id=$(printf '%s' "$msg" | jq -r '.id')
+    [ "$id" -le "$sms_hw" ] && continue
+    sms_hw=$id; changed=1
+    log "new SMS id=$id from=$(printf '%s' "$msg" | jq -r '.sender')"
+    tsms_log_message inbound sms "$msg"
+    dispatch_to_handlers sms "$msg"
+done < "$tmp"
 
+tsms_run_json 45 "$BIN_DIR/mms-receive" --since "$mms_hw" --oldest-first --save "$save_dir" --json \
+    | jq -c '.[]' > "$tmp"
+while IFS= read -r msg; do
+    id=$(printf '%s' "$msg" | jq -r '.id')
+    [ "$id" -le "$mms_hw" ] && continue
+    mms_hw=$id; changed=1
+    log "new MMS id=$id from=$(printf '%s' "$msg" | jq -r '.sender')"
+    tsms_log_message inbound mms "$msg"
+    dispatch_to_handlers mms "$msg"
+done < "$tmp"
 
-if __name__ == "__main__":
-    main()
+if [ "$changed" -eq 1 ]; then
+    tsms_save_state "$(jq -cn --argjson s "$sms_hw" --argjson m "$mms_hw" '{smsHighWater: $s, mmsHighWater: $m}')"
+fi

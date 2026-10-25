@@ -1,259 +1,154 @@
-#!/usr/bin/env python3
-"""
-mms-receive — Query received MMS from the Android telephony content provider.
+#!/data/data/com.termux/files/usr/bin/sh
+# mms-receive — Query received MMS from the Android telephony content provider.
+#
+# Usage:
+#   mms-receive [--limit N] [--since ID] [--save DIR | --no-save] [--oldest-first] [--json]
+#   mms-receive --show-config
+#
+# Requires root (su) to query content://mms and copy part files.
+# Output is always JSON (--json accepted for symmetry).
 
-Usage:
-  mms-receive [--limit N] [--since ID] [--save DIR] [--json]
-  mms-receive --show-config
+set -u
+BIN_DIR=$(dirname "$(readlink -f "$0")")
+TSMS_LOG_TAG=mms-receive
+. "$BIN_DIR/_termux_sms_lib.sh"
 
-Requires root (su) to query content://mms and copy part files.
-Platform: Android/Termux only.
-"""
+CONTENT=/system/bin/content
+ADDR_TYPE_FROM=137   # sender address type in the telephony DB
 
-import sys, os, re, json, subprocess, shutil
-from pathlib import Path
+tsms_cfg_resolve save_dir "MMS_RECEIVE_SAVE_DIR" "~/.termux-sms/media/inbound"
+tsms_cfg_resolve limit    "MMS_RECEIVE_LIMIT"    10
+CFG_save_dir=$(tsms_expand_tilde "$CFG_save_dir")
 
-# ── Configuration resolution ──────────────────────────────────────────────────
-# Priority (highest first):
-#   1. ~/.config/termux-sms/config   (INI-style KEY = value, # comments)
-#   2. Environment variables
-#   3. Built-in defaults
+# ── Content provider helpers ─────────────────────────────────────────────────
 
-CONFIG_FILE = os.path.expanduser("~/.config/termux-sms/config")
-CONTENT     = "/system/bin/content"
-ADDR_TYPE_FROM = "137"   # sender address type in telephony DB
-
-_BUILTIN = {
-    "save_dir": os.path.expanduser("~/.termux-sms/media/inbound"),
-    "limit":    "10",
+# content_query URI PROJECTION WHERE SORT -> JSON array of row objects.
+# Values are strings, NULL becomes null. Empty args are omitted from the query.
+content_query() {
+    _cmd="$CONTENT query --uri '$1'"
+    [ -n "$2" ] && _cmd="$_cmd --projection '$2'"
+    [ -n "$3" ] && _cmd="$_cmd --where \"$3\""
+    [ -n "$4" ] && _cmd="$_cmd --sort '$4'"
+    _raw=$(timeout 15 su -c "$_cmd" 2>/dev/null) || tsms_err "content query failed: $1"
+    printf '%s\n' "$_raw" | awk '
+        function esc(s) {
+            gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s)
+            gsub(/\t/, "\\t", s);  gsub(/\r/, "\\r", s)
+            return s
+        }
+        /^Row: +[0-9]+ +/ {
+            s = $0; sub(/^Row: +[0-9]+ +/, "", s)
+            out = "{"; first = 1
+            while (s != "") {
+                if (!match(s, /^[A-Za-z_][A-Za-z_0-9]*=/)) break
+                k = substr(s, 1, RLENGTH - 1); s = substr(s, RLENGTH + 1)
+                if (match(s, /, +[A-Za-z_][A-Za-z_0-9]*=/)) {
+                    v = substr(s, 1, RSTART - 1); s = substr(s, RSTART + 1); sub(/^ +/, "", s)
+                } else { v = s; s = "" }
+                gsub(/^[ \t]+|[ \t]+$/, "", v)
+                out = out (first ? "" : ",") "\"" esc(k) "\":" (v == "NULL" ? "null" : "\"" esc(v) "\"")
+                first = 0
+            }
+            print out "}"
+        }' | jq -s .
 }
 
-def _load_config_file(path):
-    cfg = {}
-    try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if "=" in line:
-                    k, _, v = line.partition("=")
-                    cfg[k.strip().lower()] = v.partition('#')[0].strip()  # strip inline comment, not just full-line
-    except FileNotFoundError:
-        pass
-    return cfg
+copy_part() {   # SRC DEST ; copies a telephony part file via root
+    timeout 10 su -c "cp '$1' '$2' && chmod 644 '$2'" >/dev/null 2>&1
+}
 
-def _resolve_config():
-    file_cfg = _load_config_file(CONFIG_FILE)
-    cfg, sources = {}, {}
+# ── MMS fetch logic ──────────────────────────────────────────────────────────
 
-    def pick(key, env_keys=()):
-        if key in file_cfg:
-            cfg[key] = file_cfg[key]
-            sources[key] = f"file:{CONFIG_FILE}"
-            return
-        for env_key in env_keys:
-            val = os.environ.get(env_key)
-            if val:
-                cfg[key] = val
-                sources[key] = f"env:{env_key}"
-                return
-        cfg[key] = _BUILTIN[key]
-        sources[key] = "default"
+get_sender() {   # MMS_ID
+    content_query "content://mms/$1/addr" "address:type" "" "" \
+        | jq -r --arg t "$ADDR_TYPE_FROM" '([.[] | select(.type == $t)][0].address) // "unknown"'
+}
 
-    pick("save_dir", ("MMS_RECEIVE_SAVE_DIR",))
-    pick("limit",    ("MMS_RECEIVE_LIMIT",))
-    cfg["save_dir"] = os.path.expanduser(cfg["save_dir"])
-    return cfg, sources
+get_parts() {   # MMS_ID SAVE_DIR("" = do not copy) -> JSON array
+    _mid=$1; _sd=$2
+    _acc=$(mktemp "${TMPDIR:-/tmp}/mms-parts.XXXXXX")
+    content_query "content://mms/$_mid/part" "_id:ct:_data:name:text" "" "" | jq -c '.[]' \
+    | while IFS= read -r row; do
+        ct=$(printf '%s' "$row" | jq -r '.ct // ""')
+        [ "$ct" = application/smil ] && continue   # layout metadata, not content
+        pid=$(printf '%s' "$row" | jq -r '._id // ""')
+        data_path=$(printf '%s' "$row" | jq -r '._data // ""')
+        part=$(printf '%s' "$row" | jq -c '{id: ._id, mime: (.ct // ""), name: .name}')
+        if [ -n "$data_path" ] && [ -n "$_sd" ]; then
+            mkdir -p "$_sd"
+            case ${data_path##*/} in *.*) ext=".${data_path##*.}" ;; *) ext="" ;; esac
+            dest="$_sd/part_${pid}${ext}"
+            if copy_part "$data_path" "$dest"; then
+                size=$(stat -c %s "$dest" 2>/dev/null || echo null)
+                part=$(printf '%s' "$part" | jq -c --arg d "$dest" --argjson s "$size" '. + {saved_path: $d, size: $s}')
+            else
+                part=$(printf '%s' "$part" | jq -c --arg e "copy failed from $data_path" '. + {saved_path: null, error: $e}')
+            fi
+        elif [ -n "$data_path" ]; then
+            part=$(printf '%s' "$part" | jq -c --arg p "$data_path" '. + {source_path: $p}')   # caller must copy
+        elif [ "$(printf '%s' "$row" | jq -r '.text // ""')" != "" ]; then
+            part=$(printf '%s' "$part" | jq -c --argjson r "$row" '. + {text: $r.text}')     # inline text/plain or similar
+        fi
+        printf '%s\n' "$part" >> "$_acc"
+    done
+    jq -s . "$_acc"; rm -f "$_acc"
+}
 
-CFG, _SOURCES = _resolve_config()
+fetch_mms() {   # LIMIT SINCE(""|N) SAVE_DIR(""|dir) OLDEST_FIRST(0|1)
+    _limit=$1; _since=$2; _sd=$3; _oldest=$4
+    [ -n "$_since" ] && _where="_id > $_since" || _where=""
+    if [ "$_oldest" -eq 1 ]; then
+        # ASC: the oldest N first — correct for high-water mark polling
+        _rows=$(content_query "content://mms/inbox" "_id:date:thread_id" "$_where" "_id ASC" | jq -c --argjson l "$_limit" '.[:$l]')
+    else
+        # DESC: the newest N, then reversed — correct for "show latest" display
+        _rows=$(content_query "content://mms/inbox" "_id:date:thread_id" "$_where" "_id DESC" | jq -c --argjson l "$_limit" '.[:$l] | reverse')
+    fi
 
-# ── Content provider helpers ──────────────────────────────────────────────────
+    _acc=$(mktemp "${TMPDIR:-/tmp}/mms-rows.XXXXXX")
+    printf '%s' "$_rows" | jq -c '.[]' | while IFS= read -r row; do
+        mid=$(printf '%s' "$row" | jq -r '._id')
+        date_ts=$(printf '%s' "$row" | jq -r '(.date // "0") | tonumber | floor')
+        sender=$(get_sender "$mid")
+        save_to=""
+        if [ -n "$_sd" ]; then
+            ts=$(date -d "@$date_ts" +%Y%m%d_%H%M%S)
+            safe_sender=$(printf '%s' "$sender" | tr -cd '0-9+')
+            save_to="$_sd/${ts}_${safe_sender}_${mid}"
+        fi
+        parts=$(get_parts "$mid" "$save_to")
+        jq -cn --argjson id "$mid" --argjson date "$date_ts" --argjson row "$row" \
+               --arg sender "$sender" --argjson parts "$parts" \
+            '{id: $id, date: $date, thread_id: $row.thread_id, sender: $sender, parts: $parts}' >> "$_acc"
+    done
+    jq -s . "$_acc"; rm -f "$_acc"
+}
 
-def _content_query(uri, projection=None, where=None, sort=None):
-    """Run /system/bin/content query as root; return list of row dicts."""
-    cmd = f"{CONTENT} query --uri '{uri}'"
-    if projection:
-        cmd += f" --projection '{':'.join(projection)}'"
-    if where:
-        cmd += f" --where \"{where}\""
-    if sort:
-        cmd += f" --sort '{sort}'"
-    try:
-        r = subprocess.run(["su", "-c", cmd], capture_output=True, text=True, timeout=15)
-        return _parse_rows(r.stdout)
-    except Exception as e:
-        print(f"[mms-receive] content query failed: {e}", file=sys.stderr)
-        return []
+# ── CLI ──────────────────────────────────────────────────────────────────────
 
-def _parse_rows(output):
-    """Parse 'Row: N key=val, key=val' lines into list of dicts."""
-    rows = []
-    for line in output.splitlines():
-        m = re.match(r"^Row:\s+\d+\s+(.+)$", line)
-        if not m:
-            continue
-        row = {}
-        for token in re.split(r",\s+(?=\w+=)", m.group(1)):
-            if "=" in token:
-                k, _, v = token.partition("=")
-                row[k.strip()] = None if v.strip() == "NULL" else v.strip()
-        rows.append(row)
-    return rows
+show_config() {
+    jq -n --arg sd "$CFG_save_dir" --arg lim "$CFG_limit" --arg s_sd "$SRC_save_dir" --arg s_lim "$SRC_limit" \
+        --arg cf "$TSMS_CONFIG_FILE" --argjson cfe "$([ -f "$TSMS_CONFIG_FILE" ] && echo true || echo false)" \
+        --arg cb "$CONTENT" --argjson cbe "$([ -e "$CONTENT" ] && echo true || echo false)" '
+        {config: {save_dir: $sd, limit: $lim}, sources: {save_dir: $s_sd, limit: $s_lim},
+         config_file: $cf, config_file_exists: $cfe,
+         content_binary: $cb, content_binary_exists: $cbe}'
+}
 
-def _copy_part(src_path, dest_path):
-    """Copy a telephony part file via root."""
-    try:
-        subprocess.run(
-            ["su", "-c", f"cp '{src_path}' '{dest_path}' && chmod 644 '{dest_path}'"],
-            capture_output=True, timeout=10, check=True
-        )
-        return True
-    except Exception:
-        return False
+limit=""; since_id=""; save_dir=$CFG_save_dir; no_save=0; oldest_first=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        -l|--limit)     [ $# -ge 2 ] || { tsms_err "$1 needs a value"; exit 1; }; limit=$2; shift ;;
+        --since)        [ $# -ge 2 ] || { tsms_err "$1 needs a value"; exit 1; }; since_id=$2; shift ;;
+        --save)         [ $# -ge 2 ] || { tsms_err "$1 needs a value"; exit 1; }; save_dir=$(tsms_expand_tilde "$2"); shift ;;
+        --no-save)      no_save=1 ;;
+        --oldest-first) oldest_first=1 ;;
+        --json)         ;;   # JSON is always the output format
+        --show-config)  show_config; exit 0 ;;
+        *)              tsms_err "unknown argument: $1"; exit 1 ;;
+    esac
+    shift
+done
 
-# ── MMS fetch logic ───────────────────────────────────────────────────────────
-
-def get_sender(mms_id):
-    rows = _content_query(
-        f"content://mms/{mms_id}/addr",
-        projection=["address", "type"],
-    )
-    for row in rows:
-        if row.get("type") == ADDR_TYPE_FROM:
-            return row.get("address", "unknown")
-    return "unknown"
-
-def get_parts(mms_id, save_dir=None):
-    rows = _content_query(
-        f"content://mms/{mms_id}/part",
-        projection=["_id", "ct", "_data", "name", "text"],
-    )
-    parts = []
-    for row in rows:
-        ct = row.get("ct") or ""
-        if ct == "application/smil":
-            continue   # layout metadata, not content
-
-        part = {
-            "id":   row.get("_id"),
-            "mime": ct,
-            "name": row.get("name"),
-        }
-
-        data_path = row.get("_data")
-        if data_path and save_dir:
-            os.makedirs(save_dir, exist_ok=True)
-            ext  = Path(data_path).suffix or ""
-            dest = os.path.join(save_dir, f"part_{row['_id']}{ext}")
-            if _copy_part(data_path, dest):
-                part["saved_path"] = dest
-                part["size"] = os.path.getsize(dest) if os.path.exists(dest) else None
-            else:
-                part["saved_path"] = None
-                part["error"] = f"copy failed from {data_path}"
-        elif data_path:
-            part["source_path"] = data_path  # caller must copy if no save_dir
-        elif row.get("text"):
-            part["text"] = row.get("text")   # inline text/plain or similar
-
-        parts.append(part)
-    return parts
-
-def fetch_mms(limit=None, since_id=None, save_dir=None, oldest_first=False):
-    limit = int(limit or CFG["limit"])
-    where = f"_id > {int(since_id)}" if since_id is not None else None
-
-    if oldest_first:
-        # ASC: get the oldest N messages first — correct for high-water mark polling
-        rows = _content_query(
-            "content://mms/inbox",
-            projection=["_id", "date", "thread_id"],
-            where=where,
-            sort="_id ASC",
-        )
-        rows = rows[:limit]
-    else:
-        # DESC: get the newest N then reverse — correct for "show latest" display
-        rows = _content_query(
-            "content://mms/inbox",
-            projection=["_id", "date", "thread_id"],
-            where=where,
-            sort="_id DESC",
-        )
-        rows = rows[:limit]
-        rows = list(reversed(rows))
-
-    results = []
-    for row in rows:
-        mms_id  = row.get("_id")
-        date_ts = int(row.get("date") or 0)
-        save_to = None
-        if save_dir:
-            import datetime
-            ts = datetime.datetime.fromtimestamp(date_ts).strftime("%Y%m%d_%H%M%S")
-            sender_raw = get_sender(mms_id)
-            safe_sender = re.sub(r"[^\d+]", "", sender_raw)
-            save_to = os.path.join(save_dir, f"{ts}_{safe_sender}_{mms_id}")
-
-        results.append({
-            "id":        int(mms_id),
-            "date":      date_ts,
-            "thread_id": row.get("thread_id"),
-            "sender":    get_sender(mms_id),
-            "parts":     get_parts(mms_id, save_dir=save_to),
-        })
-    return results
-
-# ── CLI ───────────────────────────────────────────────────────────────────────
-
-def show_config():
-    print(json.dumps({
-        "config": CFG,
-        "sources": _SOURCES,
-        "config_file": CONFIG_FILE,
-        "config_file_exists": os.path.exists(CONFIG_FILE),
-        "content_binary": CONTENT,
-        "content_binary_exists": os.path.exists(CONTENT),
-    }, indent=2))
-
-def main():
-    args = sys.argv[1:]
-
-    if "--show-config" in args:
-        show_config()
-        return
-
-    limit        = None
-    since_id     = None
-    save_dir     = CFG["save_dir"]
-    no_save      = False
-    oldest_first = False
-
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("-l", "--limit") and i + 1 < len(args):
-            limit = int(args[i + 1]); i += 2
-        elif a == "--since" and i + 1 < len(args):
-            since_id = int(args[i + 1]); i += 2
-        elif a == "--save" and i + 1 < len(args):
-            save_dir = os.path.expanduser(args[i + 1]); i += 2
-        elif a == "--no-save":
-            no_save = True; i += 1
-        elif a == "--oldest-first":
-            oldest_first = True; i += 1
-        elif a == "--json":
-            i += 1   # json is always the output format
-        else:
-            print(f"[mms-receive] unknown argument: {a}", file=sys.stderr)
-            sys.exit(1)
-
-    if no_save:
-        save_dir = None
-
-    results = fetch_mms(limit=limit, since_id=since_id, save_dir=save_dir, oldest_first=oldest_first)
-    print(json.dumps(results, indent=2))
-
-if __name__ == "__main__":
-    main()
+[ "$no_save" -eq 1 ] && save_dir=""
+fetch_mms "${limit:-$CFG_limit}" "$since_id" "$save_dir" "$oldest_first"

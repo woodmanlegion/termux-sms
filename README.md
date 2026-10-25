@@ -40,7 +40,7 @@ and one config.
 
 ## The message manager: one poller, one log, pluggable handlers
 
-`_termux_sms_lib.py` is the actual message-manager module — the one
+`_termux_sms_lib.sh` is the actual message-manager module — the one
 place that knows how to record a message and how to load/save poll
 state. Both directions go through it:
 
@@ -81,6 +81,11 @@ termux-sms send-mms +15551234567 photo.jpg  # logged
 ```
 
 ## Install
+
+Needs only what a base Termux has or `pkg install`s in one line: `jq`,
+`curl`, `termux-api` (plus the Termux:API app), and `su` for the
+root-only parts. No python. `ffmpeg` is optional (oversized MMS images
+are shrunk with it when present, sent as-is with a warning otherwise).
 
 ```bash
 bash install.sh

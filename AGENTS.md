@@ -8,11 +8,11 @@
    loop anywhere in this repo or suggest one in docs — new consumers are
    handlers in `handlers.d/`, not new pollers. This is the whole point of
    consolidating four repos into one.
-2a. **`_termux_sms_lib.py` is the only place state/message-log logic
+2a. **`_termux_sms_lib.sh` is the only place state/message-log logic
    lives.** Both directions (inbound via the poller, outbound via
    `termux-sms-send`) go through it. If a new entrypoint needs to record
-   a message, it imports this module and calls `log_message`/`send_sms`/
-   `send_mms` — it does not reimplement logging inline the way the
+   a message, it sources this library and calls `tsms_log_message`/
+   `tsms_send_sms`/`tsms_send_mms` — it does not reimplement logging inline the way the
    original four source repos each reimplemented their own config
    parsing.
 3. **A handler that fails must never block another handler or block
@@ -31,3 +31,8 @@
    (`svbase_write_run_script`, `svbase_register`) over a raw `cat > run`.
    Fall back to a plain write with a visible warning if `svbase-health`
    isn't installed — never fail silently either way.
+8. **No python.** Everything in `bin/` is POSIX sh (or bash where it
+   already was), with `jq` for JSON and `awk`/`od` for parsing and byte
+   work. python3 is not part of a base Termux install and this package
+   must not be the reason it gets added (found live on edge-33, 2026-10-25,
+   where the whole package was unrunnable without it).

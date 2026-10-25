@@ -31,6 +31,7 @@ mkdir -p "$CONFIG_DIR/handlers.d" "$DATA_DIR"
 USER_BIN="$HOME/.local/bin"
 mkdir -p "$USER_BIN"
 for f in "$SCRIPT_DIR"/bin/*; do
+    case "$(basename "$f")" in _*) continue ;; esac   # sourced libraries are not commands
     name="$(basename "$f")"
     chmod +x "$f"
     ln -sf "$f" "$USER_BIN/$name"

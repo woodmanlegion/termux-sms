@@ -1,537 +1,400 @@
-#!/usr/bin/env python3
-"""
-mms-http-send - Headless MMS via direct MMSC HTTP POST (no SmsManager, no UI)
+#!/data/data/com.termux/files/usr/bin/sh
+# mms-http-send — Headless MMS via direct MMSC HTTP POST (no SmsManager, no UI)
+#
+# Encodes a WAP binary MMS M-Send.req PDU and POSTs it to the carrier MMSC
+# through the mobile data interface (rmnet_data*), bypassing WiFi.
+#
+# Usage:
+#   mms-http-send <phone> <file> [mime-type] [--json]
+#   mms-http-send +15550001111 /sdcard/DCIM/photo.jpg
+#   mms-http-send +15550001111 /sdcard/audio.m4a audio/mp4
+#   mms-http-send --show-config          # print effective config as JSON and exit
+#
+# Requires root: curl --interface on the rmnet device needs SO_BINDTODEVICE.
+# Needs: curl, jq, od, awk. ffmpeg is optional (oversized images are shrunk
+# with it when present, otherwise sent as-is with a warning).
 
-Encodes a WAP binary MMS M-Send.req PDU and POSTs it to the AT&T MMSC
-through the mobile data interface (rmnet_data1), bypassing WiFi.
+set -u
+BIN_DIR=$(dirname "$(readlink -f "$0")")
+TSMS_LOG_TAG=mms
+. "$BIN_DIR/_termux_sms_lib.sh"
 
-Usage:
-  mms-http-send <phone> <file> [mime-type]
-  mms-http-send +15550001111 /sdcard/DCIM/photo.jpg
-  mms-http-send +15550001111 /sdcard/audio.m4a audio/mp4
-  mms-http-send --show-config          # print effective config as JSON and exit
-"""
+CURL="$TERMUX_BIN_DIR/curl"
+FFMPEG="$TERMUX_BIN_DIR/ffmpeg"
+PING=/system/bin/ping
+PROXY_HOSTNAME=proxy.mobile.att.net
 
-import sys, os, re, time, random, string, subprocess, json
+# ── Configuration resolution ─────────────────────────────────────────────────
+# Priority: ~/.config/termux-sms/config, then env vars, then built-in default.
 
-# ── Configuration resolution ──────────────────────────────────────────────────
-# Priority (highest first):
-#   1. ~/.config/termux-sms/config  (INI-style key=value, # comments)
-#   2. OPENCLAW_MMS_FROM env var
-#   3. PHONE_NUMBER env var
-#   4. Built-in default (warns on stderr)
+tsms_cfg_resolve from_number "OPENCLAW_MMS_FROM PHONE_NUMBER" ""
+tsms_cfg_resolve interface   "OPENCLAW_MMS_INTERFACE"        rmnet_data1
+tsms_cfg_resolve mmsc        "OPENCLAW_MMS_MMSC"             http://mmsc.mobile.att.net
+tsms_cfg_resolve proxy_ip    "OPENCLAW_MMS_PROXY_IP"         172.26.39.1
+tsms_cfg_resolve proxy_port  "OPENCLAW_MMS_PROXY_PORT"       80
+tsms_cfg_resolve max_bytes   "OPENCLAW_MMS_MAX_BYTES"        900000
 
-CONFIG_FILE = os.path.expanduser('~/.config/termux-sms/config')
-_BUILTIN = {
-    'from_number': '',   # must be set in ~/.config/termux-sms/config or PHONE_NUMBER env
-    'interface':   'rmnet_data1',
-    'mmsc':        'http://mmsc.mobile.att.net',
-    'proxy_ip':    '172.26.39.1',
-    'proxy_port':  '80',
-    'max_bytes':   '900000',
-}
+if [ "$SRC_from_number" = default ]; then
+    echo "[mms] Warning: FROM_NUMBER not set in $TSMS_CONFIG_FILE, OPENCLAW_MMS_FROM, or PHONE_NUMBER — using built-in default." >&2
+    echo "[mms] Edit $TSMS_CONFIG_FILE and set: FROM_NUMBER = +1XXXXXXXXXX" >&2
+fi
 
-def _load_config_file(path):
-    """Parse KEY = value config file; returns dict of lowercase keys."""
-    cfg = {}
-    try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                if '=' in line:
-                    k, _, v = line.partition('=')
-                    cfg[k.strip().lower()] = v.partition('#')[0].strip()  # strip inline comment, not just full-line
-    except FileNotFoundError:
-        pass
-    return cfg
-
-def _resolve_config():
-    """Return (config_dict, sources_dict) with per-key provenance."""
-    file_cfg = _load_config_file(CONFIG_FILE)
-    cfg, sources = {}, {}
-
-    def pick(key, env_keys=(), warn_default=False):
-        if key in file_cfg:
-            cfg[key] = file_cfg[key]
-            sources[key] = f'file:{CONFIG_FILE}'
-            return
-        for env_key in env_keys:
-            val = os.environ.get(env_key, '').strip()
-            if val:
-                cfg[key] = val
-                sources[key] = f'env:{env_key}'
-                return
-        if warn_default and key == 'from_number':
-            print(f'[mms] Warning: FROM_NUMBER not set in {CONFIG_FILE}, '
-                  'OPENCLAW_MMS_FROM, or PHONE_NUMBER — using built-in default.',
-                  file=sys.stderr)
-            print(f'[mms] Edit {CONFIG_FILE} and set: FROM_NUMBER = +1XXXXXXXXXX',
-                  file=sys.stderr)
-        cfg[key] = _BUILTIN[key]
-        sources[key] = 'default'
-
-    pick('from_number', ('OPENCLAW_MMS_FROM', 'PHONE_NUMBER'), warn_default=True)
-    pick('interface',   ('OPENCLAW_MMS_INTERFACE',))
-    pick('mmsc',        ('OPENCLAW_MMS_MMSC',))
-    pick('proxy_ip',    ('OPENCLAW_MMS_PROXY_IP',))
-    pick('proxy_port',  ('OPENCLAW_MMS_PROXY_PORT',))
-    pick('max_bytes',   ('OPENCLAW_MMS_MAX_BYTES',))
-
-    return cfg, sources
-
-_CFG, _SOURCES = _resolve_config()
-
-FFMPEG        = '/data/data/com.termux/files/usr/bin/ffmpeg'
-MMS_FROM      = _CFG['from_number']
-MOBILE_IF     = _CFG['interface']          # explicit config value or default
-_INTERFACE_EXPLICIT = _SOURCES['interface'] != 'default'  # user set it → honour it exactly
-MMSC          = _CFG['mmsc']
-PROXY_PORT    = int(_CFG['proxy_port'])
-MMS_MAX_BYTES = int(_CFG['max_bytes'])
-
-# ── Interface auto-detection ──────────────────────────────────────────────────
+# ── Interface auto-detection ─────────────────────────────────────────────────
 # When no explicit interface is configured, detect the active rmnet_data* at
 # send time so the script works across carrier data-channel rotations.
 
-def _detect_active_rmnet():
-    """Return first rmnet_data* interface that is UP and RUNNING, or None."""
-    try:
-        r = subprocess.run(['ifconfig'], capture_output=True, text=True, timeout=5)
-        current = None
-        for line in r.stdout.splitlines():
-            m = re.match(r'^(\S+):', line)
-            if m:
-                current = m.group(1)
-            if current and current.startswith('rmnet_data') and 'UP' in line and 'RUNNING' in line:
-                return current
-    except Exception:
-        pass
-    return None
-
-def _get_send_interface():
-    """Return the interface to use for this send, detecting if not configured."""
-    if _INTERFACE_EXPLICIT:
-        return MOBILE_IF
-    detected = _detect_active_rmnet()
-    return detected or MOBILE_IF
-
-# ── Proxy IP resolution ───────────────────────────────────────────────────────
-# Try DNS at runtime; fall back to cached IP from config if resolution fails.
-# The cached IP carries a resolution date — update config if sends start failing.
-PROXY_HOSTNAME = 'proxy.mobile.att.net'
-_CACHED_PROXY_IP = _CFG['proxy_ip']   # from ~/.config/termux-sms/config, dated in config comment
-
-def _resolve_proxy_ip():
-    import socket
-    try:
-        ip = socket.getaddrinfo(PROXY_HOSTNAME, None)[0][4][0]
-        return ip, 'dns'
-    except Exception:
-        return _CACHED_PROXY_IP, 'cached'
-
-PROXY_IP_FALLBACK, _PROXY_IP_SOURCE = _resolve_proxy_ip()
-
-# ── WAP binary field codes (OMA MMS 1.2, WAP-209) ───────────────────────────
-F_MESSAGE_TYPE   = 0x8C
-F_TRANSACTION_ID = 0x98
-F_MMS_VERSION    = 0x8D
-F_DATE           = 0x85
-F_FROM           = 0x89
-F_TO             = 0x97
-F_MESSAGE_CLASS  = 0x8A
-F_EXPIRY         = 0x88
-F_PRIORITY       = 0x8F
-F_CONTENT_TYPE   = 0x84
-
-MT_SEND_REQ      = 0x80   # m-send-req
-VER_1_2          = 0x92   # MMS 1.2
-
-# Well-known media types (WSP content type table, value | 0x80)
-CT_MULTIPART_RELATED = 0xB3   # application/vnd.wap.multipart.related
-CT_MULTIPART_MIXED   = 0xA3   # application/vnd.wap.multipart.mixed (0x23|0x80)
-
-# Well-known image types (WSP table)
-WSP_CT = {
-    'image/gif':       0x9D,   # 0x1D
-    'image/jpeg':      0x9E,   # 0x1E
-    'image/png':       0xA0,   # 0x20
-    'text/plain':      0x83,   # 0x03
-    'text/x-vcard':    0x87,   # 0x07
-    'text/vcard':      0x87,
+detect_active_rmnet() {   # first rmnet_data* that is UP and RUNNING, or nothing
+    timeout 5 ifconfig 2>/dev/null | awk '
+        /^[^ \t]/ { cur = $1; sub(/:$/, "", cur) }
+        cur ~ /^rmnet_data/ && /UP/ && /RUNNING/ { print cur; exit }'
 }
-# Audio, video, and other types are NOT in the WSP well-known table — use text-string
 
-# Well-known parameter codes (WSP param table, value | 0x80)
-PARAM_TYPE  = 0x89   # "type"  param code 0x09 | 0x80
-PARAM_START = 0x8A   # "start" param code 0x0A | 0x80
+get_send_interface() {
+    if [ "$SRC_interface" != default ]; then printf '%s' "$CFG_interface"; return; fi
+    _d=$(detect_active_rmnet)
+    printf '%s' "${_d:-$CFG_interface}"
+}
 
+# ── Proxy IP resolution ──────────────────────────────────────────────────────
+# Try DNS at runtime (Android's own ping resolves through the system
+# resolver); fall back to the cached IP from config if resolution fails.
 
-# ── WAP binary encoding primitives ──────────────────────────────────────────
+resolve_proxy_ip() {
+    _ip=""
+    if [ -x "$PING" ]; then
+        _ip=$(timeout 5 "$PING" -c 1 -W 1 "$PROXY_HOSTNAME" 2>/dev/null | head -1 \
+              | sed -n 's/^PING [^ ]* (\([0-9.]*\)).*/\1/p')
+    fi
+    if [ -n "$_ip" ]; then PROXY_IP=$_ip; PROXY_IP_SOURCE=dns
+    else PROXY_IP=$CFG_proxy_ip; PROXY_IP_SOURCE=cached; fi
+}
+resolve_proxy_ip
 
-def uintvar(n):
-    """Variable-length unsigned integer (7-bit chunks, MSB first, continuation bit)."""
-    if n == 0:
-        return b'\x00'
-    chunks = []
-    while n:
-        chunks.append(n & 0x7F)
-        n >>= 7
-    chunks.reverse()
-    out = bytearray()
-    for i, c in enumerate(chunks):
-        out.append(c | 0x80 if i < len(chunks) - 1 else c)
-    return bytes(out)
+# ── WAP binary encoding primitives (OMA MMS 1.2, WAP-209) ───────────────────
+# Everything is built as a lowercase hex string and converted to bytes once
+# (od for dumping, awk for the reverse -- no xxd dependency).
 
-def value_length(n):
-    """WAP value-length: short (< 31) or 0x1F + uintvar."""
-    return bytes([n]) if n < 31 else b'\x1f' + uintvar(n)
+hexdump_p() { od -An -v -tx1 | tr -d ' \n'; }                  # stdin -> lowercase hex, one line
+hex_to_bin() {                                                   # stdin hex -> raw bytes
+    LC_ALL=C awk '{ for (i = 1; i <= length($0); i += 2)
+        printf "%c", (index("0123456789abcdef", substr($0, i, 1)) - 1) * 16 + index("0123456789abcdef", substr($0, i + 1, 1)) - 1 }'
+}
+hex_of_str() { printf '%s' "$1" | hexdump_p; }                    # UTF-8 bytes
+bytelen()    { printf '%s' "$1" | wc -c | tr -d ' '; }
+hexlen()     { echo $(( ${#1} / 2 )); }                       # byte length of a hex string
 
-def long_integer(n):
-    """WAP long-integer: 1-byte length prefix + big-endian bytes."""
-    if n == 0:
-        return b'\x01\x00'
-    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
-    return bytes([len(b)]) + b
+uintvar() {   # variable-length unsigned integer: 7-bit chunks, MSB first, continuation bit
+    _n=$1; _out=""; _last=1
+    if [ "$_n" -eq 0 ]; then printf '00'; return; fi
+    while [ "$_n" -gt 0 ]; do
+        _c=$(( _n & 127 ))
+        if [ "$_last" -eq 1 ]; then _last=0; else _c=$(( _c | 128 )); fi
+        _out=$(printf '%02x' "$_c")$_out
+        _n=$(( _n >> 7 ))
+    done
+    printf '%s' "$_out"
+}
 
-def text_string(s):
-    """Null-terminated ASCII/UTF-8 string."""
-    return s.encode('utf-8') + b'\x00'
+value_length() {   # short (< 31) or 0x1F + uintvar
+    if [ "$1" -lt 31 ]; then printf '%02x' "$1"; else printf '1f%s' "$(uintvar "$1")"; fi
+}
 
-def encoded_string(s):
-    """WAP encoded-string-value: value-length + UTF-8 charset (0xEA short-int) + text + null.
-    Verified against real Android MMS PDU capture 2026-08-25."""
-    body = b'\xea' + s.encode('utf-8') + b'\x00'   # 0xEA = 0x6A|0x80 = UTF-8 as short-integer
-    return value_length(len(body)) + body
+long_integer() {   # 1-byte length prefix + big-endian bytes
+    if [ "$1" -eq 0 ]; then printf '0100'; return; fi
+    _h=$(printf '%x' "$1")
+    [ $(( ${#_h} % 2 )) -eq 1 ] && _h="0$_h"
+    printf '%02x%s' "$(( ${#_h} / 2 ))" "$_h"
+}
 
+text_string()    { printf '%s00' "$(hex_of_str "$1")"; }     # null-terminated
+
+encoded_string() {   # value-length + UTF-8 charset (0xEA short-int) + text + null
+    _body="ea$(hex_of_str "$1")00"
+    printf '%s%s' "$(value_length "$(hexlen "$_body")")" "$_body"
+}
 
 # ── MMS PDU builder ──────────────────────────────────────────────────────────
 
-# Part header well-known codes (WSP header table, value | 0x80)
-HDR_CONTENT_ID       = 0xC0   # field 0x40
-HDR_CONTENT_LOCATION = 0x8E   # field 0x0E
-PARAM_NAME           = 0x85   # param 0x05 = "name"
+mime_category() { printf '%s' "${1%%/*}"; }
 
-# MIME category helpers
-def mime_category(mime):
-    return mime.split('/')[0]   # 'image', 'audio', 'video', 'text', 'application'
+norm_filename() {   # normalised attachment filename matching Android's convention
+    case $1 in
+        image/jpeg) echo image000000.jpg ;;  image/gif)  echo image000000.gif ;;
+        image/png)  echo image000000.png ;;  image/webp) echo image000000.webp ;;
+        audio/mpeg) echo audio000000.mp3 ;;  audio/mp4)  echo audio000000.m4a ;;
+        audio/amr)  echo audio000000.amr ;;  audio/ogg)  echo audio000000.ogg ;;
+        audio/wav)  echo audio000000.wav ;;  audio/aac)  echo audio000000.aac ;;
+        video/mp4)  echo video000000.mp4 ;;  video/3gpp) echo video000000.3gp ;;
+        text/x-vcard|text/vcard) echo contact.vcf ;;
+        text/plain) echo message.txt ;;
+        *)          echo attachment.bin ;;
+    esac
+}
 
-def norm_filename(mime):
-    """Normalised attachment filename matching Android's convention."""
-    exts = {
-        'image/jpeg': 'image000000.jpg', 'image/gif': 'image000000.gif',
-        'image/png':  'image000000.png', 'image/webp': 'image000000.webp',
-        'audio/mpeg': 'audio000000.mp3', 'audio/mp4':  'audio000000.m4a',
-        'audio/amr':  'audio000000.amr', 'audio/ogg':  'audio000000.ogg',
-        'audio/wav':  'audio000000.wav', 'audio/aac':  'audio000000.aac',
-        'video/mp4':  'video000000.mp4', 'video/3gpp': 'video000000.3gp',
-        'text/x-vcard': 'contact.vcf',  'text/vcard': 'contact.vcf',
-        'text/plain': 'message.txt',
-    }
-    return exts.get(mime, 'attachment.bin')
+norm_cid() {
+    case $1 in
+        image/*) echo '<image000000>' ;;
+        audio/*) echo '<audio000000>' ;;
+        video/*) echo '<video000000>' ;;
+        text/x-vcard|text/vcard) echo '<contact>' ;;
+        *)       echo '<attachment>' ;;
+    esac
+}
 
-def norm_cid(mime):
-    cat = mime_category(mime)
-    if cat == 'image': return '<image000000>'
-    if cat == 'audio': return '<audio000000>'
-    if cat == 'video': return '<video000000>'
-    if mime in ('text/x-vcard', 'text/vcard'): return '<contact>'
-    return '<attachment>'
+wsp_ct() {   # well-known WSP content-type code (value | 0x80), or nothing
+    case $1 in
+        image/gif)  echo 9d ;; image/jpeg) echo 9e ;; image/png) echo a0 ;;
+        text/plain) echo 83 ;; text/x-vcard|text/vcard) echo 87 ;;
+    esac
+}
 
-def ct_bytes_for_part(mime, fname):
-    """Encode Content-Type for a multipart part (content-general-form)."""
-    wk = WSP_CT.get(mime)
-    if wk:
-        ct_inner = bytes([wk]) + bytes([PARAM_NAME]) + text_string(fname)
-    else:
-        ct_inner = text_string(mime) + bytes([PARAM_NAME]) + text_string(fname)
-    return value_length(len(ct_inner)) + ct_inner
+# Part header well-known codes: Content-ID 0xC0, Content-Location 0x8E,
+# "name" parameter 0x85.
+ct_bytes_for_part() {   # MIME FNAME -> content-general-form
+    _wk=$(wsp_ct "$1")
+    if [ -n "$_wk" ]; then _inner="${_wk}85$(text_string "$2")"
+    else _inner="$(text_string "$1")85$(text_string "$2")"; fi
+    printf '%s%s' "$(value_length "$(hexlen "$_inner")")" "$_inner"
+}
 
-def build_part(mime, data):
-    """Build a WAP multipart part for any supported MIME type."""
-    fname   = norm_filename(mime)
-    cid_val = norm_cid(mime)
-    ct_field = ct_bytes_for_part(mime, fname)
-    cid  = bytes([HDR_CONTENT_ID, 0x22]) + cid_val.encode() + b'\x00'
-    cloc = bytes([HDR_CONTENT_LOCATION]) + text_string(fname)
-    headers = ct_field + cid + cloc
-    return uintvar(len(headers)) + uintvar(len(data)) + headers + data
+part_headers() {   # MIME DATA_BYTES -> uintvar(hdrlen) uintvar(datalen) headers   (data appended by caller)
+    _fname=$(norm_filename "$1")
+    _hdrs="$(ct_bytes_for_part "$1" "$_fname")c022$(hex_of_str "$(norm_cid "$1")")008e$(text_string "$_fname")"
+    printf '%s%s%s' "$(uintvar "$(hexlen "$_hdrs")")" "$(uintvar "$2")" "$_hdrs"
+}
 
-def build_part_smil(smil_bytes):
-    """Build the SMIL part (always text, always content-general-form)."""
-    fname = 'smil.xml'
-    ct_inner = text_string('application/smil') + bytes([PARAM_NAME]) + text_string(fname)
-    ct_field = value_length(len(ct_inner)) + ct_inner
-    cid  = bytes([HDR_CONTENT_ID, 0x22]) + b'<smil>\x00'
-    cloc = bytes([HDR_CONTENT_LOCATION]) + text_string(fname)
-    headers = ct_field + cid + cloc
-    return uintvar(len(headers)) + uintvar(len(smil_bytes)) + headers + smil_bytes
+build_part_smil() {   # SMIL_TEXT -> complete part (hex)
+    _smil=$(hex_of_str "$1")
+    _inner="$(text_string application/smil)85$(text_string smil.xml)"
+    _hdrs="$(value_length "$(hexlen "$_inner")")${_inner}c022$(hex_of_str '<smil>')008e$(text_string smil.xml)"
+    printf '%s%s%s%s' "$(uintvar "$(hexlen "$_hdrs")")" "$(uintvar "$(hexlen "$_smil")")" "$_hdrs" "$_smil"
+}
 
-def build_smil(mime):
-    """Build SMIL document appropriate for the attachment type."""
-    cat   = mime_category(mime)
-    fname = norm_filename(mime)
-    cid   = norm_cid(mime).strip('<>') + '.ref'  # unused but kept for completeness
+build_smil() {   # MIME -> SMIL document appropriate for the attachment type
+    _fname=$(norm_filename "$1")
+    case $(mime_category "$1") in
+        image) _region='<region id="Image" fit="meet" top="0" left="0" height="100%" width="100%"/>'
+               _media="<img src=\"$_fname\" region=\"Image\" />" ;;
+        audio) _region='<region id="Text" top="70%" left="0" width="100%" height="30%"/>'
+               _media="<audio src=\"$_fname\" begin=\"0s\" />" ;;
+        video) _region='<region id="Image" fit="meet" top="0" left="0" height="100%" width="100%"/>'
+               _media="<video src=\"$_fname\" region=\"Image\" />" ;;
+        *)     _region=''; _media="<ref src=\"$_fname\" />" ;;
+    esac
+    printf '<smil><head><layout><root-layout/>%s</layout></head><body><par dur="5000ms">%s</par></body></smil>' "$_region" "$_media"
+}
 
-    if cat == 'image':
-        region = '<region id="Image" fit="meet" top="0" left="0" height="100%" width="100%"/>'
-        media  = f'<img src="{fname}" region="Image" />'
-    elif cat == 'audio':
-        region = '<region id="Text" top="70%" left="0" width="100%" height="30%"/>'
-        media  = f'<audio src="{fname}" begin="0s" />'
-    elif cat == 'video':
-        region = '<region id="Image" fit="meet" top="0" left="0" height="100%" width="100%"/>'
-        media  = f'<video src="{fname}" region="Image" />'
-    else:
-        # vcard, text, etc. — attach without a visual region
-        region = ''
-        media  = f'<ref src="{fname}" />'
+# build_pdu TO FILE MIME OUT -> writes the binary PDU to OUT; sets TXN
+build_pdu() {
+    _to=$1; _file=$2; _mime=$3; _out=$4
+    TXN=$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 12)
+    _datalen=$(stat -c %s "$_file")
 
-    layout = f'<root-layout/>{region}' if region else '<root-layout/>'
-    return (
-        f'<smil><head><layout>{layout}</layout></head>'
-        f'<body><par dur="5000ms">{media}</par></body></smil>'
-    ).encode()
+    case $_to in +*) _to_addr="$_to/TYPE=PLMN" ;; *) _to_addr="+$_to/TYPE=PLMN" ;; esac
+    _from_inner="80$(encoded_string "$CFG_from_number/TYPE=PLMN")"
+    _from_field="89$(value_length "$(hexlen "$_from_inner")")$_from_inner"
 
-def build_pdu(to_number, filepath, mime):
-    txn = ''.join(random.choices(string.ascii_lowercase + string.digits, k=12))
+    _expiry_inner="81$(long_integer $(( 7 * 24 * 3600 )))"
+    _expiry="$(value_length "$(hexlen "$_expiry_inner")")$_expiry_inner"
 
-    with open(filepath, 'rb') as f:
-        payload = f.read()
+    # Envelope Content-Type: multipart/related (0xB3); start=<smil> (0x8A); type=application/smil (0x89)
+    _ct_inner="b38a$(text_string '<smil>')89$(text_string application/smil)"
+    _ct="$(value_length "$(hexlen "$_ct_inner")")$_ct_inner"
 
-    smil = build_smil(mime)
+    _hdr="8c80"                                   # X-Mms-Message-Type: m-send-req
+    _hdr="${_hdr}98$(text_string "$TXN")"         # X-Mms-Transaction-ID
+    _hdr="${_hdr}8d92"                            # X-Mms-MMS-Version: 1.2
+    _hdr="${_hdr}85$(long_integer "$(date +%s)")" # Date
+    _hdr="${_hdr}${_from_field}"                  # From
+    _hdr="${_hdr}97$(encoded_string "$_to_addr")" # To
+    _hdr="${_hdr}8a80"                            # X-Mms-Message-Class: Personal
+    _hdr="${_hdr}88${_expiry}"                    # X-Mms-Expiry: relative, 7 days
+    _hdr="${_hdr}8681"                            # X-Mms-Delivery-Report: No
+    _hdr="${_hdr}8f81"                            # X-Mms-Priority: Normal
+    _hdr="${_hdr}9081"                            # X-Mms-Read-Reply: No
+    _hdr="${_hdr}84${_ct}"                        # Content-Type
 
-    body = uintvar(2) + build_part_smil(smil) + build_part(mime, payload)
+    _body="$(uintvar 2)$(build_part_smil "$(build_smil "$_mime")")$(part_headers "$_mime" "$_datalen")"
 
-    # Envelope Content-Type: multipart/related; start=<smil>; type=application/smil
-    ct_inner = (
-        bytes([CT_MULTIPART_RELATED]) +
-        bytes([PARAM_START]) + text_string('<smil>') +
-        bytes([PARAM_TYPE])  + text_string('application/smil')
-    )
-    ct_encoded = value_length(len(ct_inner)) + ct_inner
+    printf '%s%s' "$_hdr" "$_body" | hex_to_bin > "$_out"
+    cat "$_file" >> "$_out"
+}
 
-    expiry_inner = bytes([0x81]) + long_integer(7 * 24 * 3600)
-    expiry = value_length(len(expiry_inner)) + expiry_inner
+# ── Network: POST via curl (handles the carrier WAP proxy correctly) ─────────
 
-    to_addr   = (to_number if to_number.startswith('+') else '+' + to_number) + '/TYPE=PLMN'
-    from_addr = MMS_FROM + '/TYPE=PLMN'
-    from_es    = encoded_string(from_addr)
-    from_inner = bytes([0x80]) + from_es
-    from_field = bytes([F_FROM]) + value_length(len(from_inner)) + from_inner
-
-    pdu = bytearray()
-    pdu += bytes([F_MESSAGE_TYPE, MT_SEND_REQ])
-    pdu += bytes([F_TRANSACTION_ID]) + text_string(txn)
-    pdu += bytes([F_MMS_VERSION, VER_1_2])
-    pdu += bytes([F_DATE])           + long_integer(int(time.time()))
-    pdu += from_field
-    pdu += bytes([F_TO])             + encoded_string(to_addr)
-    pdu += bytes([F_MESSAGE_CLASS, 0x80])
-    pdu += bytes([F_EXPIRY])         + expiry
-    pdu += bytes([0x86, 0x81])                    # Delivery-Report: No
-    pdu += bytes([F_PRIORITY, 0x81])
-    pdu += bytes([0x90, 0x81])                    # Read-Reply: No
-    pdu += bytes([F_CONTENT_TYPE])   + ct_encoded
-    pdu += body
-
-    return bytes(pdu), txn
-
-
-# ── Network: POST via curl (handles AT&T proxy protocol correctly) ────────────
-
-CURL = '/data/data/com.termux/files/usr/bin/curl'
-
-def post_pdu(pdu, iface=None):
-    """Write PDU to temp file, POST via curl through carrier WAP proxy on mobile iface."""
-    if iface is None:
-        iface = _get_send_interface()
-    import tempfile
-    tmp = tempfile.NamedTemporaryFile(suffix='.pdu', delete=False)
-    tmp.write(pdu)
-    tmp.close()
-
-    cmd = [
-        CURL, '-s', '-i',
-        '--interface', iface,
-        '--proxy', f'{PROXY_IP_FALLBACK}:{PROXY_PORT}',
-        '-H', 'Accept: */*, application/vnd.wap.mms-message, application/vnd.wap.sic',
-        '-H', 'Accept-Language: en-US',
-        '-H', 'User-Agent: motorola/motorola_edge_(2021)/Android-16/Messages_31.9.226',
-        '-H', 'x-wap-profile: http://uaprof.motorola.com/phoneconfig/motov1/Profile/motov1.rdf',
-        '-H', 'Content-Type: application/vnd.wap.mms-message',
-        '-H', 'Connection: Keep-Alive',
-        '--data-binary', f'@{tmp.name}',
-        '--max-time', '30',
-        MMSC,
-    ]
-
-    result = subprocess.run(cmd, capture_output=True)
-    os.unlink(tmp.name)
-
-    if result.returncode != 0:
-        raise OSError(f'curl error {result.returncode}: {result.stderr.decode(errors="replace")}')
-
-    return result.stdout
-
+post_pdu() {   # PDU_FILE RESPONSE_FILE IFACE ; exit non-zero on curl failure (stderr in POST_ERROR)
+    _errf=$(mktemp "${TMPDIR:-/tmp}/mms-curl.XXXXXX")
+    "$CURL" -s -i \
+        --interface "$3" \
+        --proxy "$PROXY_IP:$CFG_proxy_port" \
+        -H 'Accept: */*, application/vnd.wap.mms-message, application/vnd.wap.sic' \
+        -H 'Accept-Language: en-US' \
+        -H 'User-Agent: motorola/motorola_edge_(2021)/Android-16/Messages_31.9.226' \
+        -H 'x-wap-profile: http://uaprof.motorola.com/phoneconfig/motov1/Profile/motov1.rdf' \
+        -H 'Content-Type: application/vnd.wap.mms-message' \
+        -H 'Connection: Keep-Alive' \
+        --data-binary "@$1" \
+        --max-time 30 \
+        "$CFG_mmsc" > "$2" 2>"$_errf"
+    _rc=$?
+    POST_ERROR="curl error $_rc: $(cat "$_errf")"
+    rm -f "$_errf"
+    return "$_rc"
+}
 
 # ── Image resize ─────────────────────────────────────────────────────────────
+# If the image exceeds max_bytes, scale it down iteratively with ffmpeg.
+# Prints the path to the (possibly resized) file.
 
-def shrink_image(src_path, max_bytes=MMS_MAX_BYTES):
-    """
-    If the image exceeds max_bytes, use ffmpeg to scale it down iteratively.
-    Returns path to (possibly resized) file.
-    """
-    if os.path.getsize(src_path) <= max_bytes:
-        return src_path
-
-    import tempfile
-    ext = src_path.rsplit('.', 1)[-1].lower()
-    out = tempfile.NamedTemporaryFile(suffix=f'.{ext}', delete=False)
-    out.close()
-    out_path = out.name
-
-    # Try decreasing scales until we fit
-    for scale in ['1280:-2', '960:-2', '640:-2', '480:-2']:
-        result = subprocess.run([
-            FFMPEG, '-y', '-i', src_path,
-            '-vf', f'scale={scale}',
-            '-q:v', '4',          # JPEG quality (lower = better for ffmpeg mjpeg)
-            out_path
-        ], capture_output=True)
-        if result.returncode == 0 and os.path.getsize(out_path) <= max_bytes:
-            ratio = os.path.getsize(src_path) / os.path.getsize(out_path)
-            print(f'[mms] Resized {scale}: {os.path.getsize(src_path)//1024}KB → {os.path.getsize(out_path)//1024}KB (÷{ratio:.1f})')
-            return out_path
-
-    print('[mms] Warning: could not shrink image below limit', file=sys.stderr)
-    return out_path
-
+shrink_image() {   # SRC
+    _src=$1; _size=$(stat -c %s "$_src")
+    if [ "$_size" -le "$CFG_max_bytes" ]; then printf '%s' "$_src"; return; fi
+    if [ ! -x "$FFMPEG" ]; then
+        echo "[mms] Warning: image exceeds limit and ffmpeg is not installed — sending as-is" >&2
+        printf '%s' "$_src"; return
+    fi
+    case ${_src##*/} in *.*) _ext=$(printf '%s' "${_src##*.}" | tr 'A-Z' 'a-z') ;; *) _ext=jpg ;; esac
+    _outp=$(mktemp --suffix=".$_ext" "${TMPDIR:-/tmp}/mms-shrink.XXXXXX")
+    for _scale in 1280:-2 960:-2 640:-2 480:-2; do
+        if "$FFMPEG" -y -i "$_src" -vf "scale=$_scale" -q:v 4 "$_outp" >/dev/null 2>&1; then
+            _nsize=$(stat -c %s "$_outp")
+            if [ "$_nsize" -le "$CFG_max_bytes" ]; then
+                echo "[mms] Resized $_scale: $(( _size / 1024 ))KB → $(( _nsize / 1024 ))KB (÷$(awk "BEGIN { printf \"%.1f\", $_size / $_nsize }"))" >&2
+                printf '%s' "$_outp"; return
+            fi
+        fi
+    done
+    echo '[mms] Warning: could not shrink image below limit' >&2
+    printf '%s' "$_outp"
+}
 
 # ── MIME detection ───────────────────────────────────────────────────────────
 
-MIME_MAP = {
-    'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
-    'gif': 'image/gif',  'webp': 'image/webp',
-    'mp3': 'audio/mpeg', 'm4a': 'audio/mp4',  'ogg': 'audio/ogg',
-    'wav': 'audio/wav',  'aac': 'audio/aac',  'amr': 'audio/amr',
-    'mp4': 'video/mp4',  '3gp': 'video/3gpp', 'mkv': 'video/x-matroska',
-    'vcf': 'text/x-vcard',
-    'txt': 'text/plain',
+detect_mime() {
+    case ${1##*/} in *.*) _ext=$(printf '%s' "${1##*.}" | tr 'A-Z' 'a-z') ;; *) _ext="" ;; esac
+    case $_ext in
+        jpg|jpeg) echo image/jpeg ;; png) echo image/png ;; gif) echo image/gif ;; webp) echo image/webp ;;
+        mp3) echo audio/mpeg ;; m4a) echo audio/mp4 ;; ogg) echo audio/ogg ;;
+        wav) echo audio/wav ;; aac) echo audio/aac ;; amr) echo audio/amr ;;
+        mp4) echo video/mp4 ;; 3gp) echo video/3gpp ;; mkv) echo video/x-matroska ;;
+        vcf) echo text/x-vcard ;; txt) echo text/plain ;;
+        *)   echo application/octet-stream ;;
+    esac
 }
-
-def detect_mime(path):
-    ext = path.rsplit('.', 1)[-1].lower() if '.' in path else ''
-    return MIME_MAP.get(ext, 'application/octet-stream')
-
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
-def main():
-    if len(sys.argv) >= 2 and sys.argv[1] == '--show-config':
-        active_iface = _get_send_interface()
-        out = {
-            'config': {k: _CFG[k] for k in sorted(_CFG)},
-            'sources': {k: _SOURCES[k] for k in sorted(_SOURCES)},
-            'config_file': CONFIG_FILE,
-            'config_file_exists': os.path.exists(CONFIG_FILE),
-            'interface_active': active_iface,
-            'interface_source': 'config' if _INTERFACE_EXPLICIT else 'auto-detect',
-            'proxy_ip_resolved': PROXY_IP_FALLBACK,
-            'proxy_ip_source': _PROXY_IP_SOURCE,  # 'dns' or 'cached'
-            'proxy_hostname': PROXY_HOSTNAME,
-        }
-        print(json.dumps(out, indent=2))
-        sys.exit(0)
+if [ "${1:-}" = --show-config ]; then
+    _iface=$(get_send_interface)
+    [ "$SRC_interface" != default ] && _isrc=config || _isrc=auto-detect
+    jq -n \
+        --arg from_number "$CFG_from_number" --arg interface "$CFG_interface" --arg mmsc "$CFG_mmsc" \
+        --arg proxy_ip "$CFG_proxy_ip" --arg proxy_port "$CFG_proxy_port" --arg max_bytes "$CFG_max_bytes" \
+        --arg s_from "$SRC_from_number" --arg s_if "$SRC_interface" --arg s_mmsc "$SRC_mmsc" \
+        --arg s_pip "$SRC_proxy_ip" --arg s_pport "$SRC_proxy_port" --arg s_max "$SRC_max_bytes" \
+        --arg cf "$TSMS_CONFIG_FILE" --argjson cfe "$([ -f "$TSMS_CONFIG_FILE" ] && echo true || echo false)" \
+        --arg ia "$_iface" --arg is "$_isrc" --arg pr "$PROXY_IP" --arg ps "$PROXY_IP_SOURCE" --arg ph "$PROXY_HOSTNAME" '
+        {config:  {from_number: $from_number, interface: $interface, max_bytes: $max_bytes,
+                   mmsc: $mmsc, proxy_ip: $proxy_ip, proxy_port: $proxy_port},
+         sources: {from_number: $s_from, interface: $s_if, max_bytes: $s_max,
+                   mmsc: $s_mmsc, proxy_ip: $s_pip, proxy_port: $s_pport},
+         config_file: $cf, config_file_exists: $cfe,
+         interface_active: $ia, interface_source: $is,
+         proxy_ip_resolved: $pr, proxy_ip_source: $ps, proxy_hostname: $ph}'
+    exit 0
+fi
 
-    args = sys.argv[1:]
-    json_mode = '--json' in args
-    args = [a for a in args if a != '--json']
+json_mode=0; to_num=""; filepath=""; mime=""; n=0
+for a in "$@"; do
+    if [ "$a" = --json ]; then json_mode=1; continue; fi
+    n=$((n + 1))
+    case $n in 1) to_num=$a ;; 2) filepath=$a ;; 3) mime=$a ;; esac
+done
 
-    if len(args) < 2:
-        print('Usage: mms-http-send <phone> <file> [mime] [--json]')
-        print('       mms-http-send --show-config')
-        sys.exit(1)
+if [ "$n" -lt 2 ]; then
+    echo 'Usage: mms-http-send <phone> <file> [mime] [--json]'
+    echo '       mms-http-send --show-config'
+    exit 1
+fi
+[ -n "$mime" ] || mime=$(detect_mime "$filepath")
 
-    to_num   = args[0]
-    filepath = args[1]
-    mime     = args[2] if len(args) > 2 else detect_mime(filepath)
+fail() {   # ERROR CODE
+    if [ "$json_mode" -eq 1 ]; then
+        jq -cn --arg to "$to_num" --arg f "$filepath" --arg e "$1" --arg c "$2" \
+            '{status: "error", to: $to, file: $f, error: $e, error_code: $c}'
+    else
+        echo "[mms] ERROR: $1" >&2
+    fi
+    exit 1
+}
 
-    def fail(error, code):
-        if json_mode:
-            print(json.dumps({'status': 'error', 'to': to_num,
-                              'file': filepath, 'error': error, 'error_code': code}))
-        else:
-            print(f'[mms] ERROR: {error}', file=sys.stderr)
-        sys.exit(1)
+[ -e "$filepath" ] || fail "File not found: $filepath" file_not_found
 
-    if not os.path.exists(filepath):
-        fail(f'File not found: {filepath}', 'file_not_found')
+size=$(stat -c %s "$filepath")
+size_kb=$(awk "BEGIN { printf \"%.1f\", $size / 1024 }")
+if [ "$json_mode" -eq 0 ]; then
+    echo "[mms] To:   $to_num"
+    echo "[mms] File: $filepath ($size_kb KB, $mime)"
+    echo "[mms] Via:  $PROXY_IP:$CFG_proxy_port → $CFG_mmsc"
+fi
 
-    size_kb = os.path.getsize(filepath) / 1024
-    if not json_mode:
-        print(f'[mms] To:   {to_num}')
-        print(f'[mms] File: {filepath} ({size_kb:.1f} KB, {mime})')
-        print(f'[mms] Via:  {PROXY_IP_FALLBACK}:{PROXY_PORT} → {MMSC}')
+# Resize an image if needed; warn if audio/video is oversized
+case $mime in
+    image/*) filepath=$(shrink_image "$filepath") ;;
+    *) if [ "$size" -gt "$CFG_max_bytes" ] && [ "$json_mode" -eq 0 ]; then
+           echo "[mms] Warning: $(awk "BEGIN { printf \"%.0f\", $size / 1024 }")KB exceeds ~900KB limit — carrier may reject" >&2
+       fi ;;
+esac
 
-    # Resize image if needed; warn if audio/video is oversized
-    if mime.startswith('image/'):
-        filepath = shrink_image(filepath)
-    elif os.path.getsize(filepath) > MMS_MAX_BYTES:
-        if not json_mode:
-            print(f'[mms] Warning: {size_kb:.0f}KB exceeds ~900KB limit — AT&T may reject', file=sys.stderr)
+pdu=$(mktemp "${TMPDIR:-/tmp}/mms-pdu.XXXXXX")
+resp=$(mktemp "${TMPDIR:-/tmp}/mms-resp.XXXXXX")
+trap 'rm -f "$pdu" "$resp"' EXIT
 
-    if not json_mode:
-        print('[mms] Encoding PDU...')
-    pdu, txn = build_pdu(to_num, filepath, mime)
-    if not json_mode:
-        print(f'[mms] PDU size: {len(pdu)} bytes  txn-id: {txn}')
-        print(f'[mms] Posting via {_get_send_interface()}...')
+[ "$json_mode" -eq 0 ] && echo '[mms] Encoding PDU...'
+build_pdu "$to_num" "$filepath" "$mime" "$pdu"
+pdu_bytes=$(stat -c %s "$pdu")
+iface=$(get_send_interface)
+if [ "$json_mode" -eq 0 ]; then
+    echo "[mms] PDU size: $pdu_bytes bytes  txn-id: $TXN"
+    echo "[mms] Posting via $iface..."
+fi
 
-    try:
-        response = post_pdu(pdu)
-    except PermissionError:
-        fail('SO_BINDTODEVICE requires root — re-run with su', 'permission_denied')
-    except OSError as e:
-        fail(f'Network error: {e}', 'network_error')
+post_pdu "$pdu" "$resp" "$iface" || fail "Network error: $POST_ERROR" network_error
 
-    status_line = response.split(b'\r\n')[0].decode(errors='replace')
-    header_end  = response.find(b'\r\n\r\n')
-    resp_body   = response[header_end + 4:] if header_end >= 0 else b''
-    confirmed   = len(resp_body) > 1 and resp_body[1] == 0x81
+status_line=$(head -1 "$resp" | tr -d '\r\n')
+# Body = everything after the first CRLFCRLF; the m-send-conf's second byte
+# (X-Mms-Message-Type = 0x81) is the carrier's confirmation.
+set -- $(hexdump_p < "$resp" | awk '{
+    h = $0; pos = 0; start = 1
+    while ((p = index(substr(h, start), "0d0a0d0a")) > 0) {
+        if ((start + p - 2) % 2 == 0) { pos = start + p - 1; break }
+        start = start + p
+    }
+    if (pos == 0) { print "0 00 "; exit }
+    body = substr(h, pos + 8)
+    print length(body) / 2, (length(body) >= 4 ? substr(body, 3, 2) : "00"), substr(body, 1, 80)
+}')
+body_len=$1; second_byte=$2; body_head=${3:-}
+[ "$body_len" -gt 1 ] && [ "$second_byte" = 81 ] && confirmed=1 || confirmed=0
 
-    ok = b' 200 ' in status_line.encode() or b' 204 ' in status_line.encode()
+case " $status_line " in *" 200 "*|*" 204 "*) ok=1 ;; *) ok=0 ;; esac
 
-    if json_mode:
-        out = {
-            'status':      'sent' if ok else 'error',
-            'to':          to_num,
-            'file':        filepath,
-            'mime':        mime,
-            'pdu_bytes':   len(pdu),
-            'txn_id':      txn,
-            'http_status': status_line,
-        }
-        if confirmed:
-            out['carrier_confirmed'] = True
-        if not ok:
-            out['error'] = 'Unexpected HTTP status from MMSC'
-            out['error_code'] = 'mmsc_rejected'
-        print(json.dumps(out))
-    else:
-        print(f'[mms] Response: {status_line}')
-        if confirmed:
-            print('[mms] Carrier confirmed: m-send-conf received ✓')
-        elif resp_body:
-            print(f'[mms] Response body ({len(resp_body)} bytes): {resp_body[:40].hex()}')
-        if ok:
-            print('[mms] Sent successfully.')
-        else:
-            print('[mms] Unexpected HTTP status — check response above.')
+if [ "$json_mode" -eq 1 ]; then
+    jq -cn --arg to "$to_num" --arg f "$filepath" --arg m "$mime" --argjson pb "$pdu_bytes" \
+           --arg txn "$TXN" --arg hs "$status_line" --argjson ok "$ok" --argjson conf "$confirmed" '
+        {status: (if $ok == 1 then "sent" else "error" end), to: $to, file: $f, mime: $m,
+         pdu_bytes: $pb, txn_id: $txn, http_status: $hs}
+        + (if $conf == 1 then {carrier_confirmed: true} else {} end)
+        + (if $ok == 1 then {} else {error: "Unexpected HTTP status from MMSC", error_code: "mmsc_rejected"} end)'
+else
+    echo "[mms] Response: $status_line"
+    if [ "$confirmed" -eq 1 ]; then
+        echo '[mms] Carrier confirmed: m-send-conf received ✓'
+    elif [ "$body_len" -gt 0 ]; then
+        echo "[mms] Response body ($body_len bytes): $body_head"
+    fi
+    if [ "$ok" -eq 1 ]; then echo '[mms] Sent successfully.'
+    else echo '[mms] Unexpected HTTP status — check response above.'; fi
+fi
 
-    if not ok:
-        sys.exit(1)
-
-if __name__ == '__main__':
-    main()
+[ "$ok" -eq 1 ]

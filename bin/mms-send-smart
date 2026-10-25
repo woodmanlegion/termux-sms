@@ -91,15 +91,11 @@ if su -c "grep -q 'Failed to add attachment' '$UI_DUMP'" 2>/dev/null; then
 fi
 
 # Find Send button — "Send MMS" content-desc or "Compose:Draft:Send" resource-id
-SEND_BOUNDS=$(python3 -c "
-import xml.etree.ElementTree as ET
-tree = ET.parse('$UI_DUMP')
-for node in tree.iter('node'):
-    rid=node.get('resource-id',''); desc=node.get('content-desc','')
-    if 'Compose:Draft:Send' in rid or 'Send MMS' in desc or 'Send SMS' in desc:
-        print(node.get('bounds',''))
-        break
-" 2>/dev/null || echo "")
+# uiautomator writes one <node .../> element per view; pick the first whose
+# resource-id or content-desc marks the Send button and take its bounds.
+SEND_BOUNDS=$(su -c "cat '$UI_DUMP'" 2>/dev/null | grep -o '<node [^>]*>' \
+    | grep -E 'Compose:Draft:Send|Send MMS|Send SMS' | head -1 \
+    | grep -o 'bounds="[^"]*"' | cut -d'"' -f2 || echo "")
 
 if [[ -z "$SEND_BOUNDS" ]]; then
     echo "[mms] ERROR: Could not find Send button. Check UI dump at $UI_DUMP"
