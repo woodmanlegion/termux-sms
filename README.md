@@ -111,9 +111,33 @@ whatever environment a boot-started `runsvdir` happens to have.
 
 ## Config
 
-One file, `~/.config/termux-sms/config`, all fields documented in
-`config.example`. `FROM_NUMBER` is shared between `sms-send` and
-`mms-http-send` since they're the same SIM.
+One file, `~/.config/termux-sms/config`. `install.sh` drops the prototype
+next to it as `~/.config/termux-sms/config.example`; copy it over and edit.
+Format: `KEY = value`, `#` comments (full-line or trailing), keys
+case-insensitive, last one wins. Priority per key: file, then the listed
+environment variable, then the default. `<command> --show-config` prints
+the resolved values and their sources.
+
+**Phone numbers are E.164 everywhere**: `+`, country code, subscriber
+number, digits only (`+15551234567`). `FROM_NUMBER` must carry the `+`;
+MMS encodes it verbatim.
+
+| Key | Default | Read by | Env |
+|-----|---------|---------|-----|
+| `FROM_NUMBER` | — (sending fails until set) | sms-send, mms-http-send | `OPENCLAW_SMS_FROM` / `OPENCLAW_MMS_FROM` / `PHONE_NUMBER` |
+| `SIM_SLOT` | `0` | sms-send | `OPENCLAW_SMS_SIM_SLOT` |
+| `APPLY_RATE_LIMIT_FIX` | `true` | sms-send (root) | `OPENCLAW_SMS_RATE_LIMIT_FIX` |
+| `SMS_SEND_TIMEOUT` | `30` | sms-send | `OPENCLAW_SMS_TIMEOUT` |
+| `SAVE_DIR` | `~/.termux-sms/media/inbound` | mms-receive, termux-sms-poll | `MMS_RECEIVE_SAVE_DIR` |
+| `SMS_RECEIVE_LIMIT` | `20` | sms-receive | `SMS_RECEIVE_LIMIT` |
+| `MMS_RECEIVE_LIMIT` | `10` | mms-receive | `MMS_RECEIVE_LIMIT` |
+| `INTERFACE` | auto-detect | mms-http-send | `OPENCLAW_MMS_INTERFACE` |
+| `MMSC` | AT&T MMSC | mms-http-send | `OPENCLAW_MMS_MMSC` |
+| `PROXY_IP`, `PROXY_PORT` | AT&T proxy, `80` | mms-http-send | `OPENCLAW_MMS_PROXY_IP`, `OPENCLAW_MMS_PROXY_PORT` |
+| `MAX_BYTES` | `900000` | mms-http-send | `OPENCLAW_MMS_MAX_BYTES` |
+
+The poller interval is not a config key; `install.sh` bakes it into the
+run script (`TERMUX_SMS_POLL_INTERVAL_SEC`, default 10).
 
 ## Standalone use cases
 

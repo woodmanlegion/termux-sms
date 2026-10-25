@@ -18,7 +18,7 @@ cmd_status() {
     if [[ -f "$CONFIG_DIR/config" ]]; then
         echo "  present"
     else
-        echo "  MISSING -- copy config.example there and set FROM_NUMBER (sending will fail until then)"
+        echo "  MISSING -- cp $CONFIG_DIR/config.example $CONFIG_DIR/config and set FROM_NUMBER (sending will fail until then)"
     fi
 
     echo "Poller service:"

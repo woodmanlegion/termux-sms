@@ -13,7 +13,8 @@
 #   2. Writes and enables termux-sms-poll's own sv service (via
 #      svbase-health, if present on this device -- falls back to a plain
 #      runit service definition otherwise, see below).
-#   3. Does NOT write a config file for you -- copy config.example to
+#   3. Copies config.example to ~/.config/termux-sms/config.example as the
+#      prototype, but does NOT write the config itself: copy it to
 #      ~/.config/termux-sms/config and fill in your real number.
 
 set -euo pipefail
@@ -26,6 +27,10 @@ export SVDIR="${SVDIR:-$PREFIX/var/service}"
 CONFIG_DIR="$HOME/.config/termux-sms"   # user-edited: config, handlers.d
 DATA_DIR="$HOME/.termux-sms"            # package-generated: state, messages, media
 mkdir -p "$CONFIG_DIR/handlers.d" "$DATA_DIR"
+# The prototype config lives next to the real one so the operator edits on
+# the device from a current example, not from memory. Refreshed on every
+# install; the real config is never written or touched here.
+cp "$SCRIPT_DIR/config.example" "$CONFIG_DIR/config.example"
 
 # 1. Symlink bins.
 USER_BIN="$HOME/.local/bin"
@@ -121,7 +126,7 @@ if [[ -n "$SVBASE_LIB" ]]; then
 fi
 
 if [[ ! -f "$CONFIG_DIR/config" ]]; then
-    echo "[termux-sms] No config yet -- copy config.example to $CONFIG_DIR/config and set FROM_NUMBER."
+    echo "[termux-sms] No config yet -- cp $CONFIG_DIR/config.example $CONFIG_DIR/config and set FROM_NUMBER."
     echo "[termux-sms] The poller will keep running but every send will fail until that's set."
 fi
 

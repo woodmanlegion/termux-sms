@@ -1,24 +1,49 @@
-# ~/.config/termux-sms/config — example configuration
-# Copy to ~/.config/termux-sms/config and fill in your real values.
-# ~/.config/termux-sms/ is outside this repo and never committed.
+# ~/.config/termux-sms/config — example configuration (prototype)
 #
-# See README.md for full documentation of each field.
+# install.sh drops a copy of this file next to the real one:
+#   cp ~/.config/termux-sms/config.example ~/.config/termux-sms/config
+# then edit FROM_NUMBER. Nothing in ~/.config/termux-sms/ is ever committed.
+#
+# File format
+#   KEY = value            one per line; spaces around "=" optional
+#   # comment              full-line or trailing ("KEY = value  # note")
+#   keys are case-insensitive (FROM_NUMBER, from_number: same key)
+#   last occurrence of a key wins
+#   values are taken literally: no quotes, no shell expansion; "~" is only
+#   expanded for SAVE_DIR
+# Priority for every key: this file, then the environment variable named
+# below, then the built-in default. `<command> --show-config` prints the
+# resolved values and where each one came from.
+#
+# Phone number format: E.164, everywhere in this package.
+#   "+" then country code then subscriber number, digits only.
+#   US example +15551234567 (11 digits after the "+"). No spaces, dashes,
+#   dots or parentheses, no leading 00, no bare 10-digit form.
+#   FROM_NUMBER must include the "+" (MMS encodes it verbatim as
+#   "<number>/TYPE=PLMN"). Recipients given to sms-send/mms-http-send use
+#   the same form; mms-http-send adds a missing "+", sms-send does not.
+#   Inbound "sender" fields are whatever Android reports, normally E.164.
 
-# Shared (sms-send + mms-http-send)
-FROM_NUMBER = +15550000000           # your SIM's E.164 number
+# ── Shared (sms-send, mms-http-send, termux-sms-send) ───────────────────────
+# Receiving (sms-receive, mms-receive, the poller) never needs this.
+FROM_NUMBER = +15551234567           # this SIM's own number, E.164
+                                     # env: OPENCLAW_SMS_FROM / OPENCLAW_MMS_FROM / PHONE_NUMBER
 
-# sms-send only
-SIM_SLOT             = 0             # dual-SIM slot; 0 = default, -1 = system pick
-APPLY_RATE_LIMIT_FIX = true
-SMS_SEND_TIMEOUT     = 30
+# ── sms-send ────────────────────────────────────────────────────────────────
+SIM_SLOT             = 0             # dual-SIM slot: 0 = first SIM, 1 = second, -1 = let Android pick  (env: OPENCLAW_SMS_SIM_SLOT)
+APPLY_RATE_LIMIT_FIX = true          # root: raise Android's outgoing-SMS cap before each send; false to skip  (env: OPENCLAW_SMS_RATE_LIMIT_FIX)
+SMS_SEND_TIMEOUT     = 30            # seconds to wait for termux-sms-send  (env: OPENCLAW_SMS_TIMEOUT)
 
-# sms-receive / mms-receive only
-SAVE_DIR = ~/.termux-sms/media/inbound
-LIMIT    = 10
+# ── sms-receive / mms-receive / termux-sms-poll ─────────────────────────────
+SAVE_DIR          = ~/.termux-sms/media/inbound   # where received MMS parts are copied; "~" allowed  (env: MMS_RECEIVE_SAVE_DIR)
+SMS_RECEIVE_LIMIT = 20               # default --limit for sms-receive  (env: SMS_RECEIVE_LIMIT)
+MMS_RECEIVE_LIMIT = 10               # default --limit for mms-receive  (env: MMS_RECEIVE_LIMIT)
+# The poller's interval is not a config key: it is baked into the runit run
+# script by install.sh (TERMUX_SMS_POLL_INTERVAL_SEC at install time, default 10).
 
-# mms-http-send only
-# INTERFACE = rmnet_data1            # omit to auto-detect active rmnet; set explicitly only if auto-detect picks wrong interface
-MMSC        = http://mmsc.mobile.att.net
-PROXY_IP    = 172.26.39.1            # AT&T WAP proxy — cached YYYY-MM-DD; DNS tried first at runtime
-PROXY_PORT  = 80
-MAX_BYTES   = 900000
+# ── mms-http-send (carrier-specific; the values below are AT&T US) ──────────
+# INTERFACE = rmnet_data1            # omit to auto-detect the active rmnet interface; set only if auto-detect picks the wrong one  (env: OPENCLAW_MMS_INTERFACE)
+MMSC       = http://mmsc.mobile.att.net   # carrier MMSC URL  (env: OPENCLAW_MMS_MMSC)
+PROXY_IP   = 172.26.39.1             # carrier WAP proxy; DNS for proxy.mobile.att.net is tried first at runtime, this is the fallback  (env: OPENCLAW_MMS_PROXY_IP)
+PROXY_PORT = 80                      # (env: OPENCLAW_MMS_PROXY_PORT)
+MAX_BYTES  = 900000                  # attachment size cap; larger JPEGs are shrunk with djpeg/cjpeg if installed  (env: OPENCLAW_MMS_MAX_BYTES)

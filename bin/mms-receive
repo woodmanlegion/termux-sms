@@ -17,7 +17,7 @@ CONTENT=/system/bin/content
 ADDR_TYPE_FROM=137   # sender address type in the telephony DB
 
 tsms_cfg_resolve save_dir "MMS_RECEIVE_SAVE_DIR" "~/.termux-sms/media/inbound"
-tsms_cfg_resolve limit    "MMS_RECEIVE_LIMIT"    10
+tsms_cfg_resolve mms_receive_limit "MMS_RECEIVE_LIMIT" 10
 CFG_save_dir=$(tsms_expand_tilde "$CFG_save_dir")
 
 # ── Content provider helpers ─────────────────────────────────────────────────
@@ -127,10 +127,10 @@ fetch_mms() {   # LIMIT SINCE(""|N) SAVE_DIR(""|dir) OLDEST_FIRST(0|1)
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 show_config() {
-    jq -n --arg sd "$CFG_save_dir" --arg lim "$CFG_limit" --arg s_sd "$SRC_save_dir" --arg s_lim "$SRC_limit" \
+    jq -n --arg sd "$CFG_save_dir" --arg lim "$CFG_mms_receive_limit" --arg s_sd "$SRC_save_dir" --arg s_lim "$SRC_mms_receive_limit" \
         --arg cf "$TSMS_CONFIG_FILE" --argjson cfe "$([ -f "$TSMS_CONFIG_FILE" ] && echo true || echo false)" \
         --arg cb "$CONTENT" --argjson cbe "$([ -e "$CONTENT" ] && echo true || echo false)" '
-        {config: {save_dir: $sd, limit: $lim}, sources: {save_dir: $s_sd, limit: $s_lim},
+        {config: {save_dir: $sd, mms_receive_limit: $lim}, sources: {save_dir: $s_sd, mms_receive_limit: $s_lim},
          config_file: $cf, config_file_exists: $cfe,
          content_binary: $cb, content_binary_exists: $cbe}'
 }
@@ -151,4 +151,4 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$no_save" -eq 1 ] && save_dir=""
-fetch_mms "${limit:-$CFG_limit}" "$since_id" "$save_dir" "$oldest_first"
+fetch_mms "${limit:-$CFG_mms_receive_limit}" "$since_id" "$save_dir" "$oldest_first"
