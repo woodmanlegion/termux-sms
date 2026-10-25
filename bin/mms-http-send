@@ -11,8 +11,8 @@
 #   mms-http-send --show-config          # print effective config as JSON and exit
 #
 # Requires root: curl --interface on the rmnet device needs SO_BINDTODEVICE.
-# Needs: curl, jq, od, awk. ffmpeg is optional (oversized images are shrunk
-# with it when present, otherwise sent as-is with a warning).
+# Needs: curl, jq, od, awk. libjpeg-turbo-progs is optional (oversized JPEGs
+# are shrunk with djpeg/cjpeg when present, otherwise sent as-is with a warning).
 
 set -u
 BIN_DIR=$(dirname "$(readlink -f "$0")")
@@ -20,7 +20,8 @@ TSMS_LOG_TAG=mms
 . "$BIN_DIR/_termux_sms_lib.sh"
 
 CURL="$TERMUX_BIN_DIR/curl"
-FFMPEG="$TERMUX_BIN_DIR/ffmpeg"
+DJPEG="$TERMUX_BIN_DIR/djpeg"
+CJPEG="$TERMUX_BIN_DIR/cjpeg"
 PING=/system/bin/ping
 PROXY_HOSTNAME=proxy.mobile.att.net
 
@@ -243,22 +244,28 @@ post_pdu() {   # PDU_FILE RESPONSE_FILE IFACE ; exit non-zero on curl failure (s
 }
 
 # ── Image resize ─────────────────────────────────────────────────────────────
-# If the image exceeds max_bytes, scale it down iteratively with ffmpeg.
+# If a JPEG exceeds max_bytes, decode it at a reduced scale with djpeg and
+# re-encode with cjpeg (libjpeg-turbo-progs: 632K, no other dependencies),
+# stepping 4/8 -> 1/8 until it fits. Only JPEG is handled; phone photos are
+# JPEG, and anything else over the limit is sent as-is with a warning.
 # Prints the path to the (possibly resized) file.
 
-shrink_image() {   # SRC
+shrink_image() {   # SRC MIME
     _src=$1; _size=$(stat -c %s "$_src")
     if [ "$_size" -le "$CFG_max_bytes" ]; then printf '%s' "$_src"; return; fi
-    if [ ! -x "$FFMPEG" ]; then
-        echo "[mms] Warning: image exceeds limit and ffmpeg is not installed — sending as-is" >&2
+    if [ "$2" != image/jpeg ]; then
+        echo "[mms] Warning: $2 exceeds limit and only JPEG can be shrunk — sending as-is" >&2
         printf '%s' "$_src"; return
     fi
-    case ${_src##*/} in *.*) _ext=$(printf '%s' "${_src##*.}" | tr 'A-Z' 'a-z') ;; *) _ext=jpg ;; esac
-    _outp=$(mktemp --suffix=".$_ext" "${TMPDIR:-/tmp}/mms-shrink.XXXXXX")
-    for _scale in 1280:-2 960:-2 640:-2 480:-2; do
-        if "$FFMPEG" -y -i "$_src" -vf "scale=$_scale" -q:v 4 "$_outp" >/dev/null 2>&1; then
+    if [ ! -x "$DJPEG" ] || [ ! -x "$CJPEG" ]; then
+        echo "[mms] Warning: image exceeds limit and djpeg/cjpeg are not installed (pkg install libjpeg-turbo-progs) — sending as-is" >&2
+        printf '%s' "$_src"; return
+    fi
+    _outp=$(mktemp --suffix=.jpg "${TMPDIR:-/tmp}/mms-shrink.XXXXXX")
+    for _scale in 4/8 3/8 2/8 1/8; do
+        if "$DJPEG" -scale "$_scale" "$_src" 2>/dev/null | "$CJPEG" -quality 85 -optimize > "$_outp" 2>/dev/null; then
             _nsize=$(stat -c %s "$_outp")
-            if [ "$_nsize" -le "$CFG_max_bytes" ]; then
+            if [ "$_nsize" -gt 0 ] && [ "$_nsize" -le "$CFG_max_bytes" ]; then
                 echo "[mms] Resized $_scale: $(( _size / 1024 ))KB → $(( _nsize / 1024 ))KB (÷$(awk "BEGIN { printf \"%.1f\", $_size / $_nsize }"))" >&2
                 printf '%s' "$_outp"; return
             fi
@@ -340,7 +347,7 @@ fi
 
 # Resize an image if needed; warn if audio/video is oversized
 case $mime in
-    image/*) filepath=$(shrink_image "$filepath") ;;
+    image/*) filepath=$(shrink_image "$filepath" "$mime") ;;
     *) if [ "$size" -gt "$CFG_max_bytes" ] && [ "$json_mode" -eq 0 ]; then
            echo "[mms] Warning: $(awk "BEGIN { printf \"%.0f\", $size / 1024 }")KB exceeds ~900KB limit — carrier may reject" >&2
        fi ;;

@@ -84,8 +84,10 @@ termux-sms send-mms +15551234567 photo.jpg  # logged
 
 Needs only what a base Termux has or `pkg install`s in one line: `jq`,
 `curl`, `termux-api` (plus the Termux:API app), and `su` for the
-root-only parts. No python. `ffmpeg` is optional (oversized MMS images
-are shrunk with it when present, sent as-is with a warning otherwise).
+root-only parts. No python. `libjpeg-turbo-progs` (632K) is optional: oversized
+MMS JPEGs are shrunk with its djpeg/cjpeg when present, sent as-is with a
+warning otherwise. Not ffmpeg: on Termux that pulls in 99 packages including
+python and clang.
 
 ```bash
 bash install.sh

@@ -33,6 +33,8 @@
    isn't installed — never fail silently either way.
 8. **No python.** Everything in `bin/` is POSIX sh (or bash where it
    already was), with `jq` for JSON and `awk`/`od` for parsing and byte
-   work. python3 is not part of a base Termux install and this package
-   must not be the reason it gets added (found live on edge-33, 2026-10-25,
-   where the whole package was unrunnable without it).
+   work. Nothing here may depend on python: it is not part of a base Termux
+   install and this package must never be the reason it gets added (found
+   live on edge-33, 2026-10-25, where the whole package was unrunnable). The
+   same goes for heavy optional tools: ffmpeg was tried for image resizing
+   and brought python and clang with it; libjpeg-turbo-progs does the job.
