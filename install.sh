@@ -52,8 +52,15 @@ if [[ -f "$HOME/.svbase/svbase.sh" ]]; then
 fi
 
 POLL_INTERVAL_SEC="${TERMUX_SMS_POLL_INTERVAL_SEC:-10}"
+# The run script sets its own environment on purpose: a Termux:Boot-started
+# runsvdir carries almost none (no TMPDIR, PATH without $PREFIX/bin), and
+# on Android /tmp is not writable, so every mktemp in bin/ would fail.
 RUN_SCRIPT_CONTENT="#!/data/data/com.termux/files/usr/bin/bash
 export HOME=\"$HOME\"
+export PREFIX=\"$PREFIX\"
+export TMPDIR=\"\${TMPDIR:-$PREFIX/tmp}\"
+export PATH=\"$USER_BIN:$PREFIX/bin:$PREFIX/bin/applets:/system/bin\"
+exec 2>&1
 while true; do
     \"$USER_BIN/termux-sms-poll\" >&2
     sleep $POLL_INTERVAL_SEC
@@ -70,6 +77,23 @@ else
     mkdir -p "$SVDIR/termux-sms-poll"
     echo -n "$RUN_SCRIPT_CONTENT" > "$SVDIR/termux-sms-poll/run"
     chmod +x "$SVDIR/termux-sms-poll/run"
+fi
+
+# Log service, same svlogd convention as termux-services' own directories
+# (sshd, ...): output lands in $PREFIX/var/log/sv/termux-sms-poll/current.
+# Without this the poller's stderr goes nowhere. Written once, never
+# overwritten -- it carries nothing device-specific.
+if [[ ! -f "$SVDIR/termux-sms-poll/log/run" ]]; then
+    mkdir -p "$SVDIR/termux-sms-poll/log"
+    cat > "$SVDIR/termux-sms-poll/log/run" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+pwd=${PWD%/*}
+service=${pwd##*/}
+mkdir -p "${LOGDIR:-/data/data/com.termux/files/usr/var/log}/sv/$service"
+exec svlogd -tt "${LOGDIR:-/data/data/com.termux/files/usr/var/log}/sv/$service"
+EOF
+    chmod +x "$SVDIR/termux-sms-poll/log/run"
+    echo "[termux-sms] log service written -> $PREFIX/var/log/sv/termux-sms-poll/current"
 fi
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do

@@ -104,6 +104,11 @@ through it (safe run-script writes, flap detection, `svbase-doctor
 status`). If not, it falls back to a plain `sv` service definition with a
 warning — still works, just without that protection.
 
+Either way the service is `termux-sms-poll` (`sv status termux-sms-poll`),
+its output goes to `$PREFIX/var/log/sv/termux-sms-poll/current`, and its
+run script sets its own `PATH` and `TMPDIR` so it does not depend on
+whatever environment a boot-started `runsvdir` happens to have.
+
 ## Config
 
 One file, `~/.config/termux-sms/config`, all fields documented in
