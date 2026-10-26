@@ -24,7 +24,7 @@
 #   the same form; mms-http-send adds a missing "+", sms-send does not.
 #   Inbound "sender" fields are whatever Android reports, normally E.164.
 
-# ── Shared (sms-send, mms-http-send, termux-sms-send) ───────────────────────
+# ── Shared (sms-send, mms-http-send, tsms-send) ───────────────────────
 # Receiving (sms-receive, mms-receive, the poller) never needs this.
 FROM_NUMBER = +15551234567           # this SIM's own number, E.164
                                      # env: OPENCLAW_SMS_FROM / OPENCLAW_MMS_FROM / PHONE_NUMBER
@@ -32,7 +32,7 @@ FROM_NUMBER = +15551234567           # this SIM's own number, E.164
 # ── sms-send ────────────────────────────────────────────────────────────────
 SIM_SLOT             = 0             # dual-SIM slot: 0 = first SIM, 1 = second, -1 = let Android pick  (env: OPENCLAW_SMS_SIM_SLOT)
 APPLY_RATE_LIMIT_FIX = true          # root: raise Android's outgoing-SMS cap before each send; false to skip  (env: OPENCLAW_SMS_RATE_LIMIT_FIX)
-SMS_SEND_TIMEOUT     = 30            # seconds to wait for termux-sms-send  (env: OPENCLAW_SMS_TIMEOUT)
+SMS_SEND_TIMEOUT     = 30            # seconds to wait for the Termux:API termux-sms-send binary  (env: OPENCLAW_SMS_TIMEOUT)
 
 # ── sms-receive / mms-receive / termux-sms-poll ─────────────────────────────
 SAVE_DIR          = ~/.termux-sms/media/inbound   # where received MMS parts are copied; "~" allowed  (env: MMS_RECEIVE_SAVE_DIR)

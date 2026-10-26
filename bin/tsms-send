@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# termux-sms-send — the message-manager's send entrypoint. Logs every
+# tsms-send — the message-manager's send entrypoint. Logs every
 # outbound attempt (success or failure) to ~/.termux-sms/messages.jsonl,
 # around the call to the real sms-send/mms-send.
 #
@@ -9,8 +9,12 @@
 # own CLI, termux-sms-channel) goes through this instead.
 #
 # Usage:
-#   termux-sms-send sms <phone> <message> [--json] [--tag <value>]
-#   termux-sms-send mms <phone> <file>    [--json] [--tag <value>]
+#   tsms-send sms <phone> <message> [--json] [--tag <value>]
+#   tsms-send mms <phone> <file>    [--json] [--tag <value>]
+#
+# Named tsms-send, not termux-sms-send: that is the Termux:API binary this
+# package wraps (sms-send calls it by path), and a bare "termux-sms-send" in
+# a shell whose PATH has $PREFIX/bin first runs the API tool, not this.
 #
 # --tag attaches a free-form label (e.g. "slash") to the outbound record in
 # messages.jsonl, for callers that know something about the send the
@@ -18,11 +22,11 @@
 
 set -u
 BIN_DIR=$(dirname "$(readlink -f "$0")")
-TSMS_LOG_TAG=termux-sms-send
+TSMS_LOG_TAG=tsms-send
 . "$BIN_DIR/_termux_sms_lib.sh"
 
 usage() {
-    echo "Usage: termux-sms-send <sms|mms> <phone> <message-or-file> [--json] [--tag <value>]" >&2
+    echo "Usage: tsms-send <sms|mms> <phone> <message-or-file> [--json] [--tag <value>]" >&2
     exit 1
 }
 
@@ -56,9 +60,9 @@ fi
 if [ "$json_mode" -eq 1 ]; then
     printf '%s\n' "$result"
 elif [ "$ok" -eq 0 ]; then
-    printf '[termux-sms-send] sent (%s) to %s\n' "$kind" "$to"
+    printf '[tsms-send] sent (%s) to %s\n' "$kind" "$to"
 else
-    printf '[termux-sms-send] ERROR: %s\n' \
+    printf '[tsms-send] ERROR: %s\n' \
         "$(printf '%s' "$result" | jq -r '.error // "send failed"')" >&2
 fi
 exit "$ok"

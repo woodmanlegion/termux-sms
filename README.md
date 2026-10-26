@@ -27,7 +27,7 @@ and one config.
 | `mms-send-auto` / `mms-send-smart` | Higher-level MMS send wrappers |
 | `mms-fetch` / `mms-check` / `mms-calibrate` | MMS send support tooling |
 | `termux-sms-poll` | One poll pass — checks both SMS and MMS, advances state, fans out to handlers |
-| `termux-sms-send` | The message manager's send entrypoint — logs outbound, then sends |
+| `tsms-send` | The message manager's send entrypoint — logs outbound, then sends |
 | `termux-sms` | Unified status/handler-management/send CLI |
 
 ## Two directories, two purposes
@@ -51,7 +51,7 @@ state. Both directions go through it:
   as JSON on stdin, `sms`/`mms` as `argv[1]`). A handler that exits
   non-zero is logged and skipped — it never blocks another handler or
   blocks state advancement.
-- **Outbound**: `termux-sms-send <sms|mms> <to> <body-or-file>` calls the
+- **Outbound**: `tsms-send <sms|mms> <to> <body-or-file>` calls the
   real `sms-send`/`mms-http-send`, then calls `log_message("outbound",
   ...)` with the result — success or failure, always logged. `termux-sms
   send`/`termux-sms send-mms` route through this; the raw `sms-send`/
@@ -61,16 +61,14 @@ state. Both directions go through it:
 Both directions land in the same `~/.termux-sms/messages.jsonl`, each
 entry stamped with `direction: inbound|outbound`.
 
-**Done**: `termux-sms-channel` (the openclaw plugin) now calls
-`termux-sms-send` for both `sms` and `mms` instead of invoking the raw
-`sms-send`/`mms-http-send` binaries at their old per-skill paths —
-outbound from that channel is logged here too, same as everything else.
-Its own inbound polling is still separate and untouched — it runs its
-own loop against the SIM rather than subscribing as a `termux-sms-poll`
-handler. Collapsing that into one poller is still open, and a larger
-task than the send-side rewiring was (allowFrom/secondary-number/
-slash-command/agent-dispatch logic all still lives there, deliberately
-not touched).
+**Consumer**: `termux-sms-channel` (the openclaw plugin) is a `termux-sms-poll`
+handler for inbound and calls `tsms-send` by full path for every outbound,
+so both directions of that channel land in the same log.
+
+The send entrypoint is `tsms-send`, not `termux-sms-send`: that name belongs
+to the Termux:API binary this package wraps, and a shell whose PATH puts
+`$PREFIX/bin` first (openclaw's exec tool does) would run the API tool
+instead. Nothing in `bin/` is named after a Termux:API command.
 
 ```bash
 termux-sms handlers add ~/my-scripts/notify-slack.sh

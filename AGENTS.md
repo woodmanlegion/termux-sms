@@ -10,7 +10,7 @@
    consolidating four repos into one.
 2a. **`_termux_sms_lib.sh` is the only place state/message-log logic
    lives.** Both directions (inbound via the poller, outbound via
-   `termux-sms-send`) go through it. If a new entrypoint needs to record
+   `tsms-send`) go through it. If a new entrypoint needs to record
    a message, it sources this library and calls `tsms_log_message`/
    `tsms_send_sms`/`tsms_send_mms` — it does not reimplement logging inline the way the
    original four source repos each reimplemented their own config
@@ -38,3 +38,9 @@
    live on edge-33, 2026-10-25, where the whole package was unrunnable). The
    same goes for heavy optional tools: ffmpeg was tried for image resizing
    and brought python and clang with it; libjpeg-turbo-progs does the job.
+9. **Nothing in `bin/` may share a name with a Termux:API command.** The
+   send entrypoint was `termux-sms-send` until 2026-10-25, the exact name
+   of the Termux:API binary it wraps; any caller using the bare name in a
+   shell whose PATH puts `$PREFIX/bin` first (openclaw's exec tool does)
+   got the API tool and its `-n number` usage instead. It is `tsms-send`
+   now. Check `ls $PREFIX/bin/termux-*` before naming a new bin.

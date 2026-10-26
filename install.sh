@@ -42,6 +42,16 @@ for f in "$SCRIPT_DIR"/bin/*; do
     ln -sf "$f" "$USER_BIN/$name"
     echo "[termux-sms] linked $name -> $USER_BIN/$name"
 done
+# Drop links left behind by renamed or removed bins (they point into this
+# repo but at nothing).
+for l in "$USER_BIN"/*; do
+    [[ -L "$l" ]] || continue
+    t="$(readlink "$l")"
+    if [[ "$t" == "$SCRIPT_DIR/bin/"* && ! -e "$t" ]]; then
+        rm -f "$l"
+        echo "[termux-sms] removed stale link $(basename "$l") -> $t"
+    fi
+done
 
 if ! echo "$PATH" | tr ':' '\n' | grep -qx "$USER_BIN"; then
     echo "[termux-sms] WARN: $USER_BIN is not on PATH in this shell"

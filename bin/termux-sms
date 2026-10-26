@@ -88,11 +88,11 @@ cmd_handlers() {
 case "${1:-status}" in
     status)   cmd_status ;;
     handlers) shift; cmd_handlers "$@" ;;
-    # send/send-mms go through the message manager (termux-sms-send) so the
+    # send/send-mms go through the message manager (tsms-send) so the
     # outbound attempt gets logged -- the raw sms-send/mms-send bins still
     # work directly for scripting, they just won't be recorded that way.
-    send)     shift; exec "$BIN_DIR/termux-sms-send" sms "$@" ;;
-    send-mms) shift; exec "$BIN_DIR/termux-sms-send" mms "$@" ;;
+    send)     shift; exec "$BIN_DIR/tsms-send" sms "$@" ;;
+    send-mms) shift; exec "$BIN_DIR/tsms-send" mms "$@" ;;
     receive)  shift; exec "$BIN_DIR/sms-receive" "$@" ;;
     receive-mms) shift; exec "$BIN_DIR/mms-receive" "$@" ;;
     poll-once) shift; exec "$BIN_DIR/termux-sms-poll" "$@" ;;
