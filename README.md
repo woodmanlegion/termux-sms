@@ -1,5 +1,7 @@
 # termux-sms
 
+> **Tested environment & carrier caveat:** Developed and tested on **Termux + LineageOS (Android 17, rooted)** on the **AT&T US** network. SMS uses Termux:API directly and is largely carrier-agnostic, but **MMS is carrier- and ROM-sensitive**: `config.example` defaults target **AT&T US** (which requires an MMS proxy: `proxy.mobile.att.net:80`, MMSC `http://mmsc.mobile.att.net`), whereas **T-Mobile US** and **Verizon US** typically leave the MMS proxy blank (e.g. Verizon MMSC `http://mms.vtext.com/servlets/mms`), and MVNOs vary further. Interface names (`rmnet*`), `su` access to `content://mms`, and cellular-data routing may also differ on other ROMs or carriers.
+
 A standalone SMS/MMS send-and-receive package for Android/Termux. Not an
 openclaw skill or plugin — no openclaw dependency anywhere in this repo.
 Anything can use it: an openclaw channel, a cron job, pi-agent, a plain
