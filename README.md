@@ -96,7 +96,7 @@ cp config.example ~/.config/termux-sms/config
 Receiving works with zero config (no `FROM_NUMBER` needed to read inbound
 messages). Sending needs `FROM_NUMBER` set.
 
-If [`svbase-health`](https://github.com/woodmanlegion/svbase-health) is
+If `svbase-health` is
 already installed on the device, `install.sh` registers the poller
 through it (safe run-script writes, flap detection, `svbase-doctor
 status`). If not, it falls back to a plain `sv` service definition with a

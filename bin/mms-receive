@@ -71,13 +71,13 @@ get_parts() {   # MMS_ID SAVE_DIR("" = do not copy) -> JSON array
     | while IFS= read -r row; do
         ct=$(printf '%s' "$row" | jq -r '.ct // ""')
         [ "$ct" = application/smil ] && continue   # layout metadata, not content
-        pid=$(printf '%s' "$row" | jq -r '._id // ""')
+        part_id=$(printf '%s' "$row" | jq -r '._id // ""')
         data_path=$(printf '%s' "$row" | jq -r '._data // ""')
         part=$(printf '%s' "$row" | jq -c '{id: ._id, mime: (.ct // ""), name: .name}')
         if [ -n "$data_path" ] && [ -n "$_sd" ]; then
             mkdir -p "$_sd"
             case ${data_path##*/} in *.*) ext=".${data_path##*.}" ;; *) ext="" ;; esac
-            dest="$_sd/part_${pid}${ext}"
+            dest="$_sd/part_${part_id}${ext}"
             if copy_part "$data_path" "$dest"; then
                 size=$(stat -c %s "$dest" 2>/dev/null || echo null)
                 part=$(printf '%s' "$part" | jq -c --arg d "$dest" --argjson s "$size" '. + {saved_path: $d, size: $s}')
