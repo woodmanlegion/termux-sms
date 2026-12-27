@@ -80,7 +80,7 @@ while IFS= read -r msg; do
     id=$(printf '%s' "$msg" | jq -r '.id')
     [ "$id" -le "$sms_hw" ] && continue
     sms_hw=$id; changed=1
-    log "new SMS id=$id from=$(printf '%s' "$msg" | jq -r '.sender')"
+    log "new SMS id=$id"
     tsms_log_message inbound sms "$msg"
     dispatch_to_handlers sms "$msg"
 done < "$tmp"
@@ -91,7 +91,7 @@ while IFS= read -r msg; do
     id=$(printf '%s' "$msg" | jq -r '.id')
     [ "$id" -le "$mms_hw" ] && continue
     mms_hw=$id; changed=1
-    log "new MMS id=$id from=$(printf '%s' "$msg" | jq -r '.sender')"
+    log "new MMS id=$id"
     tsms_log_message inbound mms "$msg"
     dispatch_to_handlers mms "$msg"
 done < "$tmp"
