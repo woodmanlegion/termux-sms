@@ -58,14 +58,23 @@ for entry in "${NEW_IDS[@]}"; do
         filepath="${OUT_DIR}/mms_${hdate}_part${pid}.${ext}"
         FETCHED+=("image|${pid}|${filepath}|${ct}|${date}|${sender:-unknown}|")
     else
-        # --- AUDIO: extract, convert, transcribe ---
-        safe_name="${name:-audio_${pid}}"
-        amr_path="${OUT_DIR}/mms_${hdate}_${safe_name}"
+        # --- AUDIO: extract by numeric part id, convert, transcribe ---
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        ext="bin"
+        case "$ct" in
+            audio/amr|audio/3gpp) ext="amr" ;;
+            audio/mpeg) ext="mp3" ;;
+            audio/mp4) ext="m4a" ;;
+            audio/ogg) ext="ogg" ;;
+        esac
+        amr_path="${OUT_DIR}/mms_${hdate}_part${pid}.${ext}"
         wav_path="${OUT_DIR}/mms_${hdate}_part${pid}.wav"
         txt_path="${OUT_DIR}/mms_${hdate}_part${pid}.txt"
 
-        # Copy AMR from protected storage
-        su -c "cp '${src_path}' '${amr_path}' && chmod 644 '${amr_path}'" 2>/dev/null
+        # Read audio part by numeric id via root (no external paths/names in su -c)
+        if ! (umask 077; timeout 15 su -c "/system/bin/content read --uri content://mms/part/${pid}" </dev/null > "$amr_path" 2>/dev/null) || [[ ! -s "$amr_path" ]]; then
+            rm -f "$amr_path"
+        fi
 
         transcript=""
         if [[ -f "$amr_path" ]]; then

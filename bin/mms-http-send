@@ -35,9 +35,10 @@ tsms_cfg_resolve proxy_ip    "OPENCLAW_MMS_PROXY_IP"         172.26.39.1
 tsms_cfg_resolve proxy_port  "OPENCLAW_MMS_PROXY_PORT"       80
 tsms_cfg_resolve max_bytes   "OPENCLAW_MMS_MAX_BYTES"        900000
 
-if [ "$SRC_from_number" = default ]; then
-    echo "[mms] Warning: FROM_NUMBER not set in $TSMS_CONFIG_FILE, OPENCLAW_MMS_FROM, or PHONE_NUMBER — using built-in default." >&2
+if [ "${1:-}" != "--show-config" ] && { [ "$SRC_from_number" = default ] || [ -z "$CFG_from_number" ]; }; then
+    echo "[mms] Error: FROM_NUMBER is not set in $TSMS_CONFIG_FILE, OPENCLAW_MMS_FROM, or PHONE_NUMBER." >&2
     echo "[mms] Edit $TSMS_CONFIG_FILE and set: FROM_NUMBER = +1XXXXXXXXXX" >&2
+    exit 1
 fi
 
 # ── Interface auto-detection ─────────────────────────────────────────────────
@@ -61,13 +62,25 @@ get_send_interface() {
 # resolver); fall back to the cached IP from config if resolution fails.
 
 resolve_proxy_ip() {
-    _ip=""
-    if [ -x "$PING" ]; then
-        _ip=$(timeout 5 "$PING" -c 1 -W 1 "$PROXY_HOSTNAME" 2>/dev/null | head -1 \
-              | sed -n 's/^PING [^ ]* (\([0-9.]*\)).*/\1/p')
+    PROXY_IP=""
+    PROXY_IP_SOURCE=none
+    if [ -z "$CFG_proxy_ip" ] || [ -z "$CFG_proxy_port" ]; then
+        return
     fi
-    if [ -n "$_ip" ]; then PROXY_IP=$_ip; PROXY_IP_SOURCE=dns
-    else PROXY_IP=$CFG_proxy_ip; PROXY_IP_SOURCE=cached; fi
+    case "$CFG_mmsc" in
+        *mmsc.mobile.att.net*)
+            _ip=""
+            if [ -x "$PING" ]; then
+                _ip=$(timeout 5 "$PING" -c 1 -W 1 "$PROXY_HOSTNAME" 2>/dev/null | head -1 \
+                      | sed -n 's/^PING [^ ]* (\([0-9.]*\)).*/\1/p')
+            fi
+            if [ -n "$_ip" ]; then PROXY_IP=$_ip; PROXY_IP_SOURCE=dns
+            else PROXY_IP=$CFG_proxy_ip; PROXY_IP_SOURCE=cached; fi
+            ;;
+        *)
+            PROXY_IP=$CFG_proxy_ip; PROXY_IP_SOURCE=config
+            ;;
+    esac
 }
 resolve_proxy_ip
 
@@ -225,9 +238,11 @@ build_pdu() {
 
 post_pdu() {   # PDU_FILE RESPONSE_FILE IFACE ; exit non-zero on curl failure (stderr in POST_ERROR)
     _errf=$(mktemp "${TMPDIR:-/tmp}/mms-curl.XXXXXX")
-    "$CURL" -s -i \
-        --interface "$3" \
-        --proxy "$PROXY_IP:$CFG_proxy_port" \
+    set -- "$CURL" -s -i --interface "$3"
+    if [ -n "$PROXY_IP" ] && [ -n "$CFG_proxy_port" ]; then
+        set -- "$@" --proxy "$PROXY_IP:$CFG_proxy_port"
+    fi
+    "$@" \
         -H 'Accept: */*, application/vnd.wap.mms-message, application/vnd.wap.sic' \
         -H 'Accept-Language: en-US' \
         -H 'User-Agent: motorola/motorola_edge_(2021)/Android-16/Messages_31.9.226' \

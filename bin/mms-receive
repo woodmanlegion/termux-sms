@@ -53,8 +53,33 @@ content_query() {
         }' | jq -s .
 }
 
-copy_part() {   # SRC DEST ; copies a telephony part file via root
-    timeout 10 su -c "cp '$1' '$2' && chmod 644 '$2'" >/dev/null 2>&1
+mime_to_ext() {
+    case "$1" in
+        image/jpeg|image/jpg) printf '.jpg' ;;
+        image/png) printf '.png' ;;
+        image/gif) printf '.gif' ;;
+        image/webp) printf '.webp' ;;
+        image/bmp) printf '.bmp' ;;
+        video/mp4) printf '.mp4' ;;
+        video/3gpp) printf '.3gp' ;;
+        audio/amr|audio/3gpp) printf '.amr' ;;
+        audio/mpeg) printf '.mp3' ;;
+        audio/mp4) printf '.m4a' ;;
+        audio/ogg) printf '.ogg' ;;
+        text/plain) printf '.txt' ;;
+        *) printf '.bin' ;;
+    esac
+}
+
+copy_part() {   # PART_ID DEST ; reads a telephony part by numeric id via root (writes 0600 as caller)
+    _part_id=$1; _dest=$2
+    case "$_part_id" in ''|*[!0-9]*) return 1 ;; esac
+    if (umask 077; timeout 15 su -c "/system/bin/content read --uri content://mms/part/$_part_id" </dev/null > "$_dest" 2>/dev/null) && [ -s "$_dest" ]; then
+        chmod 600 "$_dest" 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$_dest"
+    return 1
 }
 
 # ── MMS fetch logic ──────────────────────────────────────────────────────────
@@ -76,14 +101,21 @@ get_parts() {   # MMS_ID SAVE_DIR("" = do not copy) -> JSON array
         part=$(printf '%s' "$row" | jq -c '{id: ._id, mime: (.ct // ""), name: .name}')
         if [ -n "$data_path" ] && [ -n "$_sd" ]; then
             mkdir -p "$_sd"
-            case ${data_path##*/} in *.*) ext=".${data_path##*.}" ;; *) ext="" ;; esac
-            dest="$_sd/part_${part_id}${ext}"
-            if copy_part "$data_path" "$dest"; then
-                size=$(stat -c %s "$dest" 2>/dev/null || echo null)
-                part=$(printf '%s' "$part" | jq -c --arg d "$dest" --argjson s "$size" '. + {saved_path: $d, size: $s}')
-            else
-                part=$(printf '%s' "$part" | jq -c --arg e "copy failed from $data_path" '. + {saved_path: null, error: $e}')
-            fi
+            chmod 700 "$_sd" 2>/dev/null || true
+            ext=$(mime_to_ext "$ct")
+            case "$part_id" in ''|*[!0-9]*)
+                part=$(printf '%s' "$part" | jq -c '. + {saved_path: null, error: "invalid part id"}')
+                ;;
+            *)
+                dest="$_sd/part_${part_id}${ext}"
+                if copy_part "$part_id" "$dest"; then
+                    size=$(stat -c %s "$dest" 2>/dev/null || echo null)
+                    part=$(printf '%s' "$part" | jq -c --arg d "$dest" --argjson s "$size" '. + {saved_path: $d, size: $s}')
+                else
+                    part=$(printf '%s' "$part" | jq -c --arg e "read failed for part $part_id" '. + {saved_path: null, error: $e}')
+                fi
+                ;;
+            esac
         elif [ -n "$data_path" ]; then
             part=$(printf '%s' "$part" | jq -c --arg p "$data_path" '. + {source_path: $p}')   # caller must copy
         elif [ "$(printf '%s' "$row" | jq -r '.text // ""')" != "" ]; then
