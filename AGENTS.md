@@ -35,7 +35,7 @@
    already was), with `jq` for JSON and `awk`/`od` for parsing and byte
    work. Nothing here may depend on python: it is not part of a base Termux
    install and this package must never be the reason it gets added (found
-   live on edge-33, 2026-10-25, where the whole package was unrunnable). The
+   live on a clean Termux device, 2026-10-25, where the whole package was unrunnable). The
    same goes for heavy optional tools: ffmpeg was tried for image resizing
    and brought python and clang with it; libjpeg-turbo-progs does the job.
 9. **Nothing in `bin/` may share a name with a Termux:API command.** The
