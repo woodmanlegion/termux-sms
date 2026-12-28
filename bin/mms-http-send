@@ -237,8 +237,9 @@ build_pdu() {
 # ── Network: POST via curl (handles the carrier WAP proxy correctly) ─────────
 
 post_pdu() {   # PDU_FILE RESPONSE_FILE IFACE ; exit non-zero on curl failure (stderr in POST_ERROR)
+    _pdu=$1; _resp=$2; _iface=$3
     _errf=$(mktemp "${TMPDIR:-/tmp}/mms-curl.XXXXXX")
-    set -- "$CURL" -s -i --interface "$3"
+    set -- "$CURL" -s -i --interface "$_iface"
     if [ -n "$PROXY_IP" ] && [ -n "$CFG_proxy_port" ]; then
         set -- "$@" --proxy "$PROXY_IP:$CFG_proxy_port"
     fi
@@ -249,9 +250,9 @@ post_pdu() {   # PDU_FILE RESPONSE_FILE IFACE ; exit non-zero on curl failure (s
         -H 'x-wap-profile: http://uaprof.motorola.com/phoneconfig/motov1/Profile/motov1.rdf' \
         -H 'Content-Type: application/vnd.wap.mms-message' \
         -H 'Connection: Keep-Alive' \
-        --data-binary "@$1" \
+        --data-binary "@$_pdu" \
         --max-time 30 \
-        "$CFG_mmsc" > "$2" 2>"$_errf"
+        "$CFG_mmsc" > "$_resp" 2>"$_errf"
     _rc=$?
     POST_ERROR="curl error $_rc: $(cat "$_errf")"
     rm -f "$_errf"
