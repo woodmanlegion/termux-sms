@@ -72,13 +72,35 @@ if TERMUX_BIN_DIR="$FAKE_BIN" sh "$ROOT/bin/mms-http-send" +15550002222 "$TMP/te
 fi
 echo "PASS: mms-http-send refuses unset FROM_NUMBER"
 
-echo "=== 3. mms-http-send: omits --proxy when PROXY_IP/PROXY_PORT blank ==="
+echo "=== 3. mms-http-send: omits --proxy when blank, posts PDU file (not curl), writes no stray -s ==="
+TEST_CWD="$TMP/cwd"
+mkdir -p "$TEST_CWD"
 printf 'FROM_NUMBER = +15550001111\nMMSC = https://mms.example.test\nINTERFACE = rmnet_data1\nPROXY_IP =\nPROXY_PORT =\n' > "$HOME/.config/termux-sms/config"
-TERMUX_BIN_DIR="$FAKE_BIN" sh "$ROOT/bin/mms-http-send" +15550002222 "$TMP/test.jpg" image/jpeg >/dev/null 2>&1 || true
-if [[ -f "$TMP/curl-args.txt" ]] && grep -q -- '--proxy' "$TMP/curl-args.txt"; then
-  echo "FAIL: curl received --proxy despite blank PROXY_IP/PROXY_PORT: $(cat "$TMP/curl-args.txt")"
+SEND_JSON="$(cd "$TEST_CWD" && TERMUX_BIN_DIR="$FAKE_BIN" sh "$ROOT/bin/mms-http-send" +15550002222 "$TMP/test.jpg" image/jpeg --json)"
+[[ "$(printf '%s' "$SEND_JSON" | jq -r '.status')" == "sent" ]] || { echo "FAIL: expected status=sent, got: $SEND_JSON"; exit 1; }
+[[ -f "$TMP/curl-args.txt" ]] || { echo "FAIL: curl was not called"; exit 1; }
+ARGS="$(cat "$TMP/curl-args.txt")"
+if grep -q -- '--proxy' <<< "$ARGS"; then
+  echo "FAIL: curl received --proxy despite blank PROXY_IP/PROXY_PORT: $ARGS"
   exit 1
 fi
-echo "PASS: mms-http-send omits --proxy when blank"
+grep -q -- '--data-binary @.*/mms-pdu\.' <<< "$ARGS" || { echo "FAIL: curl did not receive mms-pdu file: $ARGS"; exit 1; }
+if grep -q -- "--data-binary @$FAKE_BIN/curl" <<< "$ARGS"; then
+  echo "FAIL: curl --data-binary pointed at curl binary: $ARGS"
+  exit 1
+fi
+[[ ! -e "$TEST_CWD/-s" ]] || { echo "FAIL: stray -s file created in cwd"; exit 1; }
+echo "PASS: mms-http-send omits --proxy when blank, posts PDU, no stray -s"
+
+echo "=== 4. mms-http-send: passes --proxy when configured and still posts PDU file ==="
+rm -f "$TMP/curl-args.txt"
+printf 'FROM_NUMBER = +15550001111\nMMSC = https://mms.example.test\nINTERFACE = rmnet_data1\nPROXY_IP = 198.51.100.10\nPROXY_PORT = 8080\n' > "$HOME/.config/termux-sms/config"
+SEND_JSON_P="$(cd "$TEST_CWD" && TERMUX_BIN_DIR="$FAKE_BIN" sh "$ROOT/bin/mms-http-send" +15550002222 "$TMP/test.jpg" image/jpeg --json)"
+[[ "$(printf '%s' "$SEND_JSON_P" | jq -r '.status')" == "sent" ]] || { echo "FAIL: expected status=sent with proxy, got: $SEND_JSON_P"; exit 1; }
+ARGS_P="$(cat "$TMP/curl-args.txt")"
+grep -q -- '--proxy 198.51.100.10:8080' <<< "$ARGS_P" || { echo "FAIL: expected --proxy 198.51.100.10:8080, got: $ARGS_P"; exit 1; }
+grep -q -- '--data-binary @.*/mms-pdu\.' <<< "$ARGS_P" || { echo "FAIL: curl did not receive mms-pdu file with proxy: $ARGS_P"; exit 1; }
+[[ ! -e "$TEST_CWD/-s" ]] || { echo "FAIL: stray -s file created in cwd with proxy"; exit 1; }
+echo "PASS: mms-http-send passes --proxy and posts PDU cleanly"
 
 echo "ALL_TERMUX_SMS_TESTS_PASS=1"
